@@ -12,18 +12,11 @@ struct TextFormatter {
 
     static let baseFont = TextDefaults.font
 
-    // MARK: - Current state
-
     var selectedRange: NSRange { textView.selectedRange() }
     var hasSelection: Bool { selectedRange.length > 0 }
 
     /// Attributes a new character would get: the selection's first run, or the
     /// typing attributes when nothing is selected.
-    ///
-    /// With a collapsed caret the typing attributes are authoritative — AppKit
-    /// reseeds them from the caret position on every selection change, and
-    /// reading the storage instead would discard formatting the user just chose
-    /// for the text they are about to type.
     var currentAttributes: [NSAttributedString.Key: Any] {
         guard let storage = textView.textStorage, storage.length > 0 else { return textView.typingAttributes }
         let range = selectedRange
@@ -40,15 +33,20 @@ struct TextFormatter {
     }
 
     func isTraitActive(_ trait: NSFontDescriptor.SymbolicTraits) -> Bool {
-        currentFont.fontDescriptor.symbolicTraits.contains(trait)
+        if currentFont.fontDescriptor.symbolicTraits.contains(trait) { return true }
+        if trait == .italic {
+            let obliqueness = (currentAttributes[.obliqueness] as? CGFloat)
+                ?? (currentAttributes[.obliqueness] as? NSNumber).map { CGFloat($0.doubleValue) }
+                ?? 0
+            return obliqueness > 0.01
+        }
+        return false
     }
 
     func isAttributeActive(_ key: NSAttributedString.Key) -> Bool {
         guard let value = currentAttributes[key] as? Int else { return false }
         return value != 0
     }
-
-    // MARK: - Mutations
 
     /// Transforms the font of every run in the target range individually.
     func transformFonts(_ transform: (NSFont) -> NSFont) {
@@ -93,12 +91,59 @@ struct TextFormatter {
 
     func toggleTrait(_ trait: NSFontDescriptor.SymbolicTraits) {
         let shouldAdd = !isTraitActive(trait)
-        transformFonts { font in
-            var traits = font.fontDescriptor.symbolicTraits
-            if shouldAdd { traits.insert(trait) } else { traits.remove(trait) }
-            let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
-            return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+        if trait == .italic {
+            toggleItalic(shouldAdd: shouldAdd)
+            return
         }
+        transformFonts { font in
+            Self.font(font, withTrait: trait, enabled: shouldAdd)
+        }
+    }
+
+    /// Applies a native italic face when available or falls back to synthetic
+    /// obliqueness for families like PingFang SC that ship no italic member.
+    private func toggleItalic(shouldAdd: Bool) {
+        guard hasSelection, let storage = textView.textStorage else {
+            var attributes = textView.typingAttributes
+            let font = (attributes[.font] as? NSFont) ?? currentFont
+            let converted = Self.font(font, withTrait: .italic, enabled: shouldAdd)
+            attributes[.font] = converted
+            if shouldAdd && !converted.fontDescriptor.symbolicTraits.contains(.italic) {
+                attributes[.obliqueness] = TextDefaults.italicObliqueness
+            } else {
+                attributes.removeValue(forKey: .obliqueness)
+            }
+            textView.typingAttributes = attributes
+            return
+        }
+
+        let range = selectedRange
+        var runs: [(NSRange, NSFont)] = []
+        storage.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
+            runs.append((subrange, (value as? NSFont) ?? TextFormatter.baseFont))
+        }
+        edit { storage in
+            for (subrange, font) in runs {
+                let converted = Self.font(font, withTrait: .italic, enabled: shouldAdd)
+                storage.addAttribute(.font, value: converted, range: subrange)
+                if shouldAdd && !converted.fontDescriptor.symbolicTraits.contains(.italic) {
+                    storage.addAttribute(.obliqueness, value: TextDefaults.italicObliqueness, range: subrange)
+                } else {
+                    storage.removeAttribute(.obliqueness, range: subrange)
+                }
+            }
+        }
+    }
+
+    private static func font(
+        _ font: NSFont,
+        withTrait trait: NSFontDescriptor.SymbolicTraits,
+        enabled: Bool
+    ) -> NSFont {
+        var traits = font.fontDescriptor.symbolicTraits
+        if enabled { traits.insert(trait) } else { traits.remove(trait) }
+        let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
+        return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
     }
 
     func setFontSize(_ size: CGFloat) {
@@ -138,8 +183,6 @@ struct TextFormatter {
             }
         }
     }
-
-    // MARK: - Helpers
 
     private func edit(_ body: (NSTextStorage) -> Void) {
         guard let storage = textView.textStorage else { return }
