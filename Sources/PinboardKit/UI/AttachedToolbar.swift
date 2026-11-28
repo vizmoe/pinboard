@@ -1,28 +1,43 @@
 import AppKit
 
+/// Window seam implemented by pin panels hosting an `AttachedToolbar` so the
+/// shared UI layer never depends on concrete window controllers or managers.
+protocol ToolbarHostingWindow: AnyObject {
+    func forwardToolbarMagnify(_ event: NSEvent)
+    func cancelToolbarEditing()
+}
+
 final class ToolbarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func magnify(with event: NSEvent) {
-        guard let pinController = (parent as? PinPanel)?.pinController else {
-            super.magnify(with: event)
+        if let host = parent as? ToolbarHostingWindow {
+            host.forwardToolbarMagnify(event)
             return
         }
-        (pinController.manager ?? .shared).handleResponderMagnify(event, for: pinController)
+        super.magnify(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if let host = parent as? ToolbarHostingWindow {
+            host.cancelToolbarEditing()
+            return
+        }
+        super.cancelOperation(sender)
     }
 }
 
-/// Compact control strip in a child panel pinned to a pin window.
+/// Compact control strip in a child panel pinned to a parent window.
 ///
 /// Child windows follow their parent when it moves, so the strip never covers
-/// the content and survives dragging. Subclasses fill `stack` and call
-/// `finalizeLayout()`.
+/// the content and survives dragging. Subclasses populate `stack` (either
+/// single-row horizontal or multi-row vertical) and call `finalizeLayout()`.
 class AttachedToolbar: NSObject {
     let panel: NSPanel
     let stack = NSStackView()
 
-    override init() {
+    init(orientation: NSUserInterfaceLayoutOrientation = .horizontal) {
         panel = ToolbarPanel(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 32),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -50,9 +65,9 @@ class AttachedToolbar: NSObject {
         background.layer?.cornerCurve = .continuous
         background.layer?.masksToBounds = true
 
-        stack.orientation = .horizontal
+        stack.orientation = orientation
         stack.spacing = 3
-        stack.alignment = .centerY
+        stack.alignment = orientation == .vertical ? .centerX : .centerY
         stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(stack)
@@ -73,6 +88,8 @@ class AttachedToolbar: NSObject {
     var isAttached: Bool { panel.parent != nil }
 
     func show(attachedTo parent: NSWindow) {
+        panel.level = parent.level
+        panel.collectionBehavior = parent.collectionBehavior
         if panel.parent == nil { parent.addChildWindow(panel, ordered: .above) }
         reposition()
         panel.orderFrontRegardless()
@@ -83,7 +100,7 @@ class AttachedToolbar: NSObject {
         panel.orderOut(nil)
     }
 
-    /// Centred under the pin, flipped above when there is no room below.
+    /// Centred under the parent window, flipped above when there is no room below.
     func reposition() {
         guard let parent = panel.parent else { return }
         let parentFrame = parent.frame

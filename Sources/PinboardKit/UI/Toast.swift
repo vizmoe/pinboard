@@ -7,6 +7,10 @@ enum Toast {
     private static var dismissWorkItem: DispatchWorkItem?
 
     static func show(_ message: String, duration: TimeInterval = 1.6) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { show(message, duration: duration) }
+            return
+        }
         dismissWorkItem?.cancel()
         panel?.orderOut(nil)
 

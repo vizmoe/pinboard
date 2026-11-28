@@ -40,3 +40,14 @@ final class PinPanel: NSPanel {
         pinController?.endEditing()
     }
 }
+
+extension PinPanel: ToolbarHostingWindow {
+    func forwardToolbarMagnify(_ event: NSEvent) {
+        guard let pinController else { return }
+        (pinController.manager ?? .shared).handleResponderMagnify(event, for: pinController)
+    }
+
+    func cancelToolbarEditing() {
+        pinController?.endEditing()
+    }
+}

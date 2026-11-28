@@ -7,16 +7,6 @@ struct ChromeItem {
     var isToggled: Bool = false
 }
 
-/// Controls in pin windows must react to the very first click: the panels are
-/// non-activating, so they are usually not the key window when clicked.
-class FirstMouseButton: NSButton {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-final class FirstMouseSlider: NSSlider {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
 final class ChromeButton: FirstMouseButton {
     var handler: (() -> Void)?
     private(set) var isToggledItem: Bool = false
@@ -68,15 +58,7 @@ final class ChromeButton: FirstMouseButton {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
+        trackingArea = installHoverTrackingArea(replacing: trackingArea)
     }
 
     override func mouseEntered(with event: NSEvent) {

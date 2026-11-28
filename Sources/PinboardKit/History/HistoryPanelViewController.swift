@@ -40,7 +40,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
 
     private let detailCard = DetailCardContainerView()
     private let detailAmbientWell = AmbientImageWellView()
-    private let detailImageContainer = FlippedDetailContainerView()
+    private let detailImageContainer = FlippedView()
     private let errorIcon = NSImageView()
     private var backButton: PanelIconButton!
     private var detailButtons: [NSButton] = []
@@ -51,7 +51,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     private var listOrigin = NSPoint.zero
     private var listHeight: CGFloat = 0
     private var detailHeight: CGFloat = 40
-    private static let width: CGFloat = 320
+    private static let width: CGFloat = PanelLayoutMetrics.panelWidth
     private static let listTop: CGFloat = 90
     private static let noResultsHeight: CGFloat = 104
 
@@ -190,7 +190,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     private func layoutContent() {
         let width = view.bounds.width
         let height = view.bounds.height
-        toolbar.frame = NSRect(x: 10, y: 10, width: width - 20, height: PinsPanelViewController.headerHeight)
+        toolbar.frame = NSRect(x: 10, y: 10, width: width - 20, height: PanelLayoutMetrics.headerHeight)
         searchField.frame = NSRect(x: 10, y: 56, width: width - 20, height: 28)
         scrollView.frame = NSRect(x: 6, y: Self.listTop, width: width - 12, height: listHeight)
         tableView.tableColumns.first?.width = scrollView.contentSize.width
@@ -575,10 +575,6 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     @objc private func deleteRecord() { if let id = model?.selection { model?.delete(id); reloadHistory(); focusSearch() } }
 }
 
-private final class FlippedDetailContainerView: NSView {
-    override var isFlipped: Bool { true }
-}
-
 private final class HistoryTableRowView: NSTableRowView {
     override var isEmphasized: Bool {
         get { false }
@@ -690,14 +686,7 @@ final class HistoryRowView: NSTableCellView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self
-        )
-        addTrackingArea(area)
-        hoverTracking = area
+        hoverTracking = installHoverTrackingArea(replacing: hoverTracking)
     }
 
     override func mouseEntered(with event: NSEvent) {

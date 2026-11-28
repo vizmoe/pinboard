@@ -487,15 +487,3 @@ private final class AnnotationWidthSlider: NSSlider {
         super.mouseDown(with: event)
     }
 }
-
-private final class FirstMouseSegmentedControl: NSSegmentedControl {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-private final class FirstMouseComboBox: NSComboBox {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-private final class FirstMouseStepper: NSStepper {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}

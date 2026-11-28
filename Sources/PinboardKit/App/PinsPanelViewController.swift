@@ -19,11 +19,10 @@ final class PinsPanelViewController: NSViewController {
     private(set) var toggleVisibilityButton: PanelIconButton!
     private(set) var closeAllButton: PanelIconButton!
     private var scrollBoundsObserver: NSObjectProtocol?
-    private static let width: CGFloat = 320
+    private static let width: CGFloat = PanelLayoutMetrics.panelWidth
     private static let rowHeight: CGFloat = 52
     private static let rowSpacing: CGFloat = 2
-    /// Header controls (28) + gap + hairline; content begins just below it.
-    static let headerHeight: CGFloat = 38
+    static let headerHeight: CGFloat = PanelLayoutMetrics.headerHeight
     private static let listTop: CGFloat = 52
 
     init(manager: PinWindowManager) {
@@ -234,10 +233,6 @@ final class PinsPanelViewController: NSViewController {
     @objc private func closeAll() { manager.closeAll(); reloadPins() }
 }
 
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
-
 /// One pin in the list: a flat row on the glass with a real thumbnail, the pin's
 /// own text, and per-pin actions that appear on hover or keyboard focus.
 final class PinRowView: NSView {
@@ -327,14 +322,7 @@ final class PinRowView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self
-        )
-        addTrackingArea(area)
-        hoverTracking = area
+        hoverTracking = installHoverTrackingArea(replacing: hoverTracking)
     }
 
     override func mouseEntered(with event: NSEvent) {
