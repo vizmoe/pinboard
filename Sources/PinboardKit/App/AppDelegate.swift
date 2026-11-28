@@ -92,6 +92,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func focusedPin(for window: NSWindow? = NSApp.keyWindow) -> PinWindowController? {
-        ((window as? PinPanel) ?? (window?.parent as? PinPanel))?.pinController
+        manager.pinController(for: window)
     }
 }

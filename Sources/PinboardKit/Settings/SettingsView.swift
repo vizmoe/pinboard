@@ -3,14 +3,14 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var preferences: Preferences
+    let actions: SettingsActions
     @State private var hotkeyError: String?
-    @State private var hasBackgroundGestureAccess = PinWindowManager.shared.hasBackgroundGestureAccess
+    @State private var hasBackgroundGestureAccess: Bool
 
-    /// nil means "Not Set" — a cleared shortcut is simply a disabled one.
-    private var currentShortcut: HotKeyManager.Shortcut? {
-        guard preferences.hotkeyEnabled else { return nil }
-        return HotKeyManager.Shortcut(keyCode: preferences.hotkeyKeyCode,
-                                      carbonModifiers: preferences.hotkeyModifiers)
+    init(preferences: Preferences, actions: SettingsActions) {
+        self.preferences = preferences
+        self.actions = actions
+        _hasBackgroundGestureAccess = State(initialValue: actions.hasBackgroundGestureAccess())
     }
 
     var body: some View {
@@ -19,9 +19,15 @@ struct SettingsView: View {
                 HStack {
                     Text("Pin clipboard")
                     Spacer()
-                    ShortcutRecorder(shortcut: currentShortcut) { apply($0) }
-                        .frame(width: 150, height: 24)
-                    Button("Reset to Default") { apply(HotKeyManager.defaultShortcut) }
+                    ShortcutRecorder(
+                        shortcut: preferences.hotkeyShortcut,
+                        onRecordingChange: { recording in
+                            if recording { actions.suspendHotKey() } else { actions.resumeHotKey() }
+                        },
+                        onRecord: { apply($0) }
+                    )
+                    .frame(width: 150, height: 24)
+                    Button("Reset to Default") { apply(Shortcut.defaultShortcut) }
                         .controlSize(.small)
                 }
                 if let hotkeyError {
@@ -93,15 +99,15 @@ struct SettingsView: View {
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
-            hasBackgroundGestureAccess = PinWindowManager.shared.hasBackgroundGestureAccess
+            hasBackgroundGestureAccess = actions.hasBackgroundGestureAccess()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            hasBackgroundGestureAccess = PinWindowManager.shared.hasBackgroundGestureAccess
+            hasBackgroundGestureAccess = actions.hasBackgroundGestureAccess()
         }
     }
 
     private func requestBackgroundGestureAccess() {
-        let granted = PinWindowManager.shared.requestBackgroundGestureAccess()
+        let granted = actions.requestBackgroundGestureAccess()
         hasBackgroundGestureAccess = granted
         if !granted,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
@@ -109,27 +115,30 @@ struct SettingsView: View {
         }
     }
 
-    /// Registers the shortcut first; preferences only update on success so a
-    /// conflict can never leave Settings claiming the shortcut is active.
-    /// `nil` clears the binding (and unregisters it) — that's the disable path.
-    private func apply(_ shortcut: HotKeyManager.Shortcut?) {
+    private func apply(_ shortcut: Shortcut?) {
+        hotkeyError = Self.applyShortcut(shortcut, preferences: preferences, actions: actions)
+    }
+
+    /// Registers the shortcut first; updates preferences atomically only on
+    /// success so conflicts never leave Settings claiming a binding is active.
+    static func applyShortcut(
+        _ shortcut: Shortcut?,
+        preferences: Preferences,
+        actions: SettingsActions
+    ) -> String? {
         guard let shortcut else {
-            preferences.hotkeyEnabled = false
-            hotkeyError = nil
-            return
+            preferences.setHotkey(nil)
+            return nil
         }
-        if HotKeyManager.shared.register(shortcut) {
-            preferences.hotkeyKeyCode = shortcut.keyCode
-            preferences.hotkeyModifiers = shortcut.carbonModifiers
-            preferences.hotkeyEnabled = true
-            hotkeyError = nil
-        } else {
-            hotkeyError = "\"\(shortcut.displayString)\" is already in use. Pick another combination."
+        if actions.registerShortcut(shortcut) {
+            preferences.setHotkey(shortcut)
+            return nil
         }
+        actions.resumeHotKey()
+        return "\"\(shortcut.displayString)\" is already in use. Pick another combination."
     }
 }
 
-/// A small sample of how a theme paints a Markdown pin.
 private struct MarkdownThemePreview: View {
     let theme: MarkdownTheme
 
