@@ -38,13 +38,6 @@ struct ResizeEdge: OptionSet {
     }
 }
 
-extension NSScreen {
-    static var underMouse: NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
-    }
-}
-
 private typealias CGSConnectionID = UInt32
 @_silgen_name("CGSMainConnectionID") private func CGSMainConnectionID() -> CGSConnectionID
 @_silgen_name("CGSSetConnectionProperty") private func CGSSetConnectionProperty(

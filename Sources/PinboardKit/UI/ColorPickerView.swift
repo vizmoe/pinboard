@@ -29,6 +29,7 @@ final class ColorPickerView: NSView, NSTextFieldDelegate {
     private(set) var clearButton: NSButton?
     private(set) var hexField: NSTextField!
     private let hexPreview = ColorPreviewView()
+    private var isApplyingHexInput = false
 
     init(clearTitle: String?) {
         super.init(frame: .zero)
@@ -127,7 +128,9 @@ final class ColorPickerView: NSView, NSTextFieldDelegate {
         hexField.textColor = .labelColor
         hexField.toolTip = "HEX colour (#RRGGBB or #RRGGBBAA)"
         hexPreview.fill = parsed
+        isApplyingHexInput = true
         selectedColor = parsed
+        isApplyingHexInput = false
         onPick?(parsed)
         return true
     }
@@ -140,7 +143,9 @@ final class ColorPickerView: NSView, NSTextFieldDelegate {
             swatch.isChosen = swatch.matches(selected)
         }
         if let selected {
-            hexField.stringValue = selected.hexString
+            if !isApplyingHexInput {
+                hexField.stringValue = selected.hexString
+            }
             hexField.textColor = .labelColor
             hexPreview.fill = selected
         }
