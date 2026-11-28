@@ -4,52 +4,54 @@ import CryptoKit
 /// Produces irreversible mosaic and secure-blur images from a base bitmap,
 /// shared by the on-screen canvas and the exporter so both look identical.
 ///
-/// Unlike naive `CIPixellate` or `CIGaussianBlur` (which preserve invertible
-/// per-block pixel averages or linear convolutions), both effects first
-/// coarsely quantize each cell and permute/blend across a multi-cell
-/// neighborhood using `SHA256`. `mosaic` keeps the crisp uniform tiles;
-/// `secureBlur` smooths across the scrambled tiles so the result looks like a
-/// soft blur while discarding sub-block stroke density and glyph geometry.
+/// Both effects coarsely quantize each cell and permute/blend across a
+/// multi-cell neighborhood using `SHA256`. `mosaic` keeps crisp tiles;
+/// `secureBlur` runs an O(W*H) separable sliding-window box blur across the
+/// scrambled tiles.
 final class ImageEffects {
     private let base: CGImage
-    private var mosaicCache: [Int: CGImage] = [:]
-    private var blurCache: [Int: CGImage] = [:]
+    private let mosaicCache = NSCache<NSNumber, CGImage>()
+    private let blurCache = NSCache<NSNumber, CGImage>()
+
+    private static let cacheCountLimit = 8
+    private static let cacheCostLimitBytes = 64 * 1024 * 1024
 
     init(base: CGImage) {
         self.base = base
+        mosaicCache.countLimit = Self.cacheCountLimit
+        mosaicCache.totalCostLimit = Self.cacheCostLimitBytes
+        blurCache.countLimit = Self.cacheCountLimit
+        blurCache.totalCostLimit = Self.cacheCostLimitBytes
     }
 
-    var mosaic: CGImage? {
-        mosaic(blockSize: nil)
-    }
-
-    var blurred: CGImage? {
-        secureBlur(radius: nil)
-    }
+    var mosaic: CGImage? { mosaic(blockSize: nil) }
+    var blurred: CGImage? { secureBlur(radius: nil) }
 
     func mosaic(blockSize: Int? = nil) -> CGImage? {
         let size = resolvedBlockSize(blockSize)
         guard size > 0 else { return nil }
-        if let cached = mosaicCache[size] { return cached }
+        let key = NSNumber(value: size)
+        if let cached = mosaicCache.object(forKey: key) { return cached }
         guard var buffer = scrambledBuffer(cellSize: size),
               let image = makeImage(from: &buffer.pixels, width: buffer.width, height: buffer.height) else {
             return nil
         }
-        mosaicCache[size] = image
+        mosaicCache.setObject(image, forKey: key, cost: buffer.width * buffer.height * 4)
         return image
     }
 
     func secureBlur(radius: Int? = nil) -> CGImage? {
         let size = resolvedBlockSize(radius)
         guard size > 0 else { return nil }
-        if let cached = blurCache[size] { return cached }
+        let key = NSNumber(value: size)
+        if let cached = blurCache.object(forKey: key) { return cached }
         guard var buffer = scrambledBuffer(cellSize: size) else { return nil }
         let blurRadius = max(4, size * 2 / 3)
         smoothBoxBlur(&buffer.pixels, width: buffer.width, height: buffer.height, radius: blurRadius)
         guard let image = makeImage(from: &buffer.pixels, width: buffer.width, height: buffer.height) else {
             return nil
         }
-        blurCache[size] = image
+        blurCache.setObject(image, forKey: key, cost: buffer.width * buffer.height * 4)
         return image
     }
 
@@ -66,17 +68,7 @@ final class ImageEffects {
         let height = base.height
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let context = CGContext(
-            data: &pixels,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else { return nil }
+        guard let context = makeRGBAContext(pixels: &pixels, width: width, height: height) else { return nil }
         context.draw(base, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         let cols = (width + size - 1) / size
@@ -184,25 +176,46 @@ final class ImageEffects {
         return (pixels, width, height)
     }
 
+    /// O(W*H) two-pass separable sliding-window box blur.
     private func smoothBoxBlur(_ pixels: inout [UInt8], width: Int, height: Int, radius: Int) {
         guard radius > 1, width > 1, height > 1 else { return }
         let bytesPerRow = width * 4
         var temp = pixels
         let r = min(radius, min(width - 1, height - 1))
+
         for _ in 0..<2 {
-            // Horizontal pass
             for y in 0..<height {
                 let rowOffset = y * bytesPerRow
-                for x in 0..<width {
-                    let x0 = max(0, x - r)
-                    let x1 = min(width - 1, x + r)
-                    let count = x1 - x0 + 1
-                    var sumR = 0, sumG = 0, sumB = 0
-                    for sx in x0...x1 {
-                        let off = rowOffset + sx * 4
+                let initialRight = min(width - 1, r)
+                var sumR = 0, sumG = 0, sumB = 0
+                var count = initialRight + 1
+                for sx in 0...initialRight {
+                    let off = rowOffset + sx * 4
+                    sumR += Int(pixels[off])
+                    sumG += Int(pixels[off + 1])
+                    sumB += Int(pixels[off + 2])
+                }
+                temp[rowOffset] = UInt8(sumR / count)
+                temp[rowOffset + 1] = UInt8(sumG / count)
+                temp[rowOffset + 2] = UInt8(sumB / count)
+                temp[rowOffset + 3] = 255
+
+                for x in 1..<width {
+                    let enterX = x + r
+                    if enterX < width {
+                        let off = rowOffset + enterX * 4
                         sumR += Int(pixels[off])
                         sumG += Int(pixels[off + 1])
                         sumB += Int(pixels[off + 2])
+                        count += 1
+                    }
+                    let leaveX = x - r - 1
+                    if leaveX >= 0 {
+                        let off = rowOffset + leaveX * 4
+                        sumR -= Int(pixels[off])
+                        sumG -= Int(pixels[off + 1])
+                        sumB -= Int(pixels[off + 2])
+                        count -= 1
                     }
                     let dst = rowOffset + x * 4
                     temp[dst] = UInt8(sumR / count)
@@ -211,19 +224,39 @@ final class ImageEffects {
                     temp[dst + 3] = 255
                 }
             }
-            // Vertical pass
+
             for x in 0..<width {
                 let colOffset = x * 4
-                for y in 0..<height {
-                    let y0 = max(0, y - r)
-                    let y1 = min(height - 1, y + r)
-                    let count = y1 - y0 + 1
-                    var sumR = 0, sumG = 0, sumB = 0
-                    for sy in y0...y1 {
-                        let off = sy * bytesPerRow + colOffset
+                let initialBottom = min(height - 1, r)
+                var sumR = 0, sumG = 0, sumB = 0
+                var count = initialBottom + 1
+                for sy in 0...initialBottom {
+                    let off = sy * bytesPerRow + colOffset
+                    sumR += Int(temp[off])
+                    sumG += Int(temp[off + 1])
+                    sumB += Int(temp[off + 2])
+                }
+                pixels[colOffset] = UInt8(sumR / count)
+                pixels[colOffset + 1] = UInt8(sumG / count)
+                pixels[colOffset + 2] = UInt8(sumB / count)
+                pixels[colOffset + 3] = 255
+
+                for y in 1..<height {
+                    let enterY = y + r
+                    if enterY < height {
+                        let off = enterY * bytesPerRow + colOffset
                         sumR += Int(temp[off])
                         sumG += Int(temp[off + 1])
                         sumB += Int(temp[off + 2])
+                        count += 1
+                    }
+                    let leaveY = y - r - 1
+                    if leaveY >= 0 {
+                        let off = leaveY * bytesPerRow + colOffset
+                        sumR -= Int(temp[off])
+                        sumG -= Int(temp[off + 1])
+                        sumB -= Int(temp[off + 2])
+                        count -= 1
                     }
                     let dst = y * bytesPerRow + colOffset
                     pixels[dst] = UInt8(sumR / count)
@@ -236,18 +269,20 @@ final class ImageEffects {
     }
 
     private func makeImage(from pixels: inout [UInt8], width: Int, height: Int) -> CGImage? {
-        let bytesPerRow = width * 4
+        makeRGBAContext(pixels: &pixels, width: width, height: height)?.makeImage()
+    }
+
+    private func makeRGBAContext(pixels: inout [UInt8], width: Int, height: Int) -> CGContext? {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let context = CGContext(
+        return CGContext(
             data: &pixels,
             width: width,
             height: height,
             bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: width * 4,
             space: colorSpace,
             bitmapInfo: bitmapInfo
-        ) else { return nil }
-        return context.makeImage()
+        )
     }
 }

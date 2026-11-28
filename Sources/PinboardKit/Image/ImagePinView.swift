@@ -1,12 +1,13 @@
 import AppKit
-import UniformTypeIdentifiers
 
 /// Image pin: displays the original bitmap and hosts the annotation canvas.
 ///
-/// Editing is non-destructive — the window only scales the presentation layer
-/// and annotations live in a separate store, so the source pixels are never
-/// resampled or re-encoded until the pin is copied or saved.
+/// Editing is non-destructive — the window scales the presentation layer while
+/// annotations live in `AnnotationStore`, and `ImageCompositor` flattens
+/// pixels only when copying, saving, or generating previews.
 final class ImagePinView: NSView, PinContentDisplaying {
+    typealias CropGeometryState = CropWindowGeometry.State
+
     weak var pinController: PinWindowController?
 
     private(set) var baseImage: NSImage
@@ -16,57 +17,25 @@ final class ImagePinView: NSView, PinContentDisplaying {
     private let canvas: AnnotationCanvasView
     private(set) var annotationToolbar: AnnotationToolbar?
     private(set) var isAnnotating = false
+    private(set) var cropGeometryState: CropGeometryState
+    private weak var observedWindow: NSWindow?
 
     var minimumPinSize: CGSize { CGSize(width: 60, height: 40) }
     var supportsZoom: Bool { true }
     var hasOpaqueIntrinsicContent: Bool { true }
+    var contentAspectRatio: CGSize? { sourceRect.size }
+    var pinUndoManager: UndoManager? { isAnnotating ? annotationStore.undoManager : nil }
+
+    private var pixelSize: CGSize { baseImage.pixelSize }
+    private var sourceRect: CGRect { annotationStore.cropRect ?? CGRect(origin: .zero, size: pixelSize) }
 
     var previewTitle: String {
         "\(annotationStore.isEmpty ? "Image" : "Annotated Image") · \(Int(sourceRect.width)) × \(Int(sourceRect.height))"
     }
 
-    func menuPreview(fitting maxSize: CGSize) -> NSImage? {
-        let source = sourceRect
-        guard let baseCGImage, source.width > 0, source.height > 0 else { return nil }
-        let scale = min(maxSize.width / source.width, maxSize.height / source.height, 1)
-        let size = CGSize(width: source.width * scale, height: source.height * scale)
-        return PinMenuPreview.image(size: size) { context, rect in
-            NSColor.textBackgroundColor.setFill()
-            rect.fill()
-            context.cgContext.scaleBy(x: scale, y: scale)
-            context.cgContext.translateBy(x: -source.minX, y: -source.minY)
-            context.cgContext.draw(baseCGImage, in: CGRect(origin: .zero, size: pixelSize))
-            AnnotationRenderer.draw(canvas.previewAnnotations, imageSize: pixelSize, effects: effects, in: context)
-        }
-    }
-    var contentAspectRatio: CGSize? { sourceRect.size }
-    var pinUndoManager: UndoManager? { isAnnotating ? annotationStore.undoManager : nil }
-
-    /// Tracks how the pin window's geometry corresponds to the uncropped/cropped
-    /// source region so undoing a crop restores the exact pre-crop window size.
-    enum CropGeometryState: Equatable {
-        case uncropped(sourceSize: CGSize)
-        case cropped(sourceSize: CGSize, uncroppedWindowSize: CGSize, croppedWindowSize: CGSize)
-
-        var sourceSize: CGSize {
-            switch self {
-            case .uncropped(let size), .cropped(let size, _, _): return size
-            }
-        }
-
-        var uncroppedWindowSize: CGSize? {
-            if case .cropped(_, let uncropped, _) = self { return uncropped }
-            return nil
-        }
-    }
-
-    private var pixelSize: CGSize { baseImage.pixelSize }
-    private var sourceRect: CGRect { annotationStore.cropRect ?? CGRect(origin: .zero, size: pixelSize) }
-    private(set) var cropGeometryState: CropGeometryState
-
     init(image: NSImage, annotations: AnnotationStore.Payload? = nil) {
         baseImage = image
-        cropGeometryState = .uncropped(sourceSize: image.pixelSize)
+        cropGeometryState = CropWindowGeometry.initialState(pixelSize: image.pixelSize, cropRect: annotations?.cropRect)
         baseCGImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         effects = baseCGImage.map(ImageEffects.init(base:))
         canvas = AnnotationCanvasView(store: annotationStore, imageSize: image.pixelSize, effects: effects)
@@ -75,8 +44,6 @@ final class ImagePinView: NSView, PinContentDisplaying {
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.contents = baseCGImage
-        // Fills whatever size the user drags out; the backing pixels are never
-        // touched, only how the layer presents them.
         layer?.contentsGravity = .resize
         layer?.magnificationFilter = .trilinear
         layer?.minificationFilter = .trilinear
@@ -107,9 +74,20 @@ final class ImagePinView: NSView, PinContentDisplaying {
         layer?.contentsScale = window?.backingScaleFactor ?? 2
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let observedWindow {
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.didResizeNotification, object: observedWindow
+            )
+            self.observedWindow = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
+        observedWindow = window
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowGeometryChanged),
             name: NSWindow.didResizeNotification, object: window
@@ -166,8 +144,6 @@ final class ImagePinView: NSView, PinContentDisplaying {
         pinController?.refreshChrome()
     }
 
-    /// Annotation mode survives losing key focus to the colour panel or a save
-    /// sheet, but not another pin or another app taking over.
     func handleResignKey() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isAnnotating else { return }
@@ -177,83 +153,64 @@ final class ImagePinView: NSView, PinContentDisplaying {
     }
 
     func refreshAfterStoreChange() {
-        let previousSize = cropGeometryState.sourceSize
-        let currentSourceSize = sourceRect.size
         canvas.reconcileSelection()
         updateContentsRect()
-        if previousSize != currentSourceSize,
-           previousSize.width > 0, previousSize.height > 0,
-           let window {
-            if annotationStore.cropRect == nil,
-               case .cropped(_, let uncropped, let cropped) = cropGeometryState,
-               window.frame.size == cropped {
-                cropGeometryState = .uncropped(sourceSize: currentSourceSize)
-                resize(to: uncropped)
-            } else {
-                let beforeCrop = previousSize == pixelSize ? window.frame.size : cropGeometryState.uncroppedWindowSize
-                let scaleX = window.frame.width / previousSize.width
-                let scaleY = window.frame.height / previousSize.height
-                applyCrop(displayScale: (x: scaleX, y: scaleY))
-                if let beforeCrop, annotationStore.cropRect != nil {
-                    cropGeometryState = .cropped(
-                        sourceSize: currentSourceSize,
-                        uncroppedWindowSize: beforeCrop,
-                        croppedWindowSize: window.frame.size
-                    )
-                } else {
-                    cropGeometryState = .uncropped(sourceSize: currentSourceSize)
-                }
-            }
-        } else {
-            switch cropGeometryState {
-            case .uncropped:
-                cropGeometryState = .uncropped(sourceSize: currentSourceSize)
-            case .cropped(_, let uncropped, let cropped):
-                cropGeometryState = annotationStore.cropRect == nil
-                    ? .uncropped(sourceSize: currentSourceSize)
-                    : .cropped(sourceSize: currentSourceSize, uncroppedWindowSize: uncropped, croppedWindowSize: cropped)
-            }
+        let transition = CropWindowGeometry.reconcile(
+            currentState: cropGeometryState,
+            cropRect: annotationStore.cropRect,
+            pixelSize: pixelSize,
+            windowSize: window?.frame.size,
+            minimumPinSize: minimumPinSize
+        )
+        cropGeometryState = transition.nextState
+        if let targetSize = transition.targetWindowSize {
+            resize(to: targetSize)
         }
         canvas.needsDisplay = true
         annotationToolbar?.syncSelection()
     }
 
     func restoreOriginalImage() {
+        let wasEmpty = annotationStore.isEmpty
         canvas.commitTextEditor()
         canvas.cancelCrop()
         annotationStore.reset()
-        refreshAfterStoreChange()
+        if wasEmpty { refreshAfterStoreChange() }
     }
 
-    /// Restores annotations from a history record so re-pinned images stay editable.
     func restoreAnnotations(_ data: Data) throws {
         annotationStore.restore(try AnnotationStore.decode(data))
     }
 
     private func updateContentsRect() {
-        guard let layer, pixelSize.width > 0, pixelSize.height > 0 else { return }
-        let source = sourceRect
-        layer.contentsRect = CGRect(
-            x: source.minX / pixelSize.width,
-            y: (pixelSize.height - source.maxY) / pixelSize.height,
-            width: source.width / pixelSize.width,
-            height: source.height / pixelSize.height
-        )
+        guard let layer, let rect = CropWindowGeometry.contentsRect(sourceRect: sourceRect, pixelSize: pixelSize) else {
+            return
+        }
+        layer.contentsRect = rect
     }
 
-    /// Called after a crop is confirmed: keeps the cropped region at the same
-    /// on-screen scale it had before, anchored at the window's top-left.
     func applyCrop(displayScale: (x: CGFloat, y: CGFloat)) {
         updateContentsRect()
-        let source = sourceRect
-        let size = CGSize(
-            width: max((source.width * displayScale.x).rounded(), minimumPinSize.width),
-            height: max((source.height * displayScale.y).rounded(), minimumPinSize.height)
+        let size = CropWindowGeometry.croppedWindowSize(
+            for: sourceRect.size,
+            displayScale: displayScale,
+            minimumPinSize: minimumPinSize
         )
         resize(to: size)
     }
 
     // MARK: - PinContentDisplaying
+
+    func menuPreview(fitting maxSize: CGSize) -> NSImage? {
+        ImageCompositor.renderPreview(
+            baseCGImage: baseCGImage,
+            pixelSize: pixelSize,
+            annotations: canvas.previewAnnotations,
+            cropRect: annotationStore.cropRect,
+            effects: effects,
+            fitting: maxSize
+        )
+    }
 
     func idealSize(fitting maxSize: CGSize) -> CGSize {
         var size = naturalPointSize
@@ -266,12 +223,6 @@ final class ImagePinView: NSView, PinContentDisplaying {
         return CGSize(width: size.width.rounded(), height: size.height.rounded())
     }
 
-    /// Point size the image should occupy on screen.
-    ///
-    /// Bitmaps coming from the pasteboard usually carry no DPI hint, so their
-    /// point size equals their pixel size. On a Retina display that would show
-    /// a screenshot at twice its captured size, hence the backing-scale divide.
-    /// Images that do declare a resolution are trusted as-is.
     var naturalPointSize: CGSize {
         let pixels = sourceRect.size
         let declared = baseImage.size
@@ -283,8 +234,10 @@ final class ImagePinView: NSView, PinContentDisplaying {
     func currentContent() -> PinContent { .image(renderedImage()) }
 
     func captureState() -> PinContentState {
-        PinContentState(content: .image(baseImage),
-                        annotationData: annotationStore.isEmpty ? nil : annotationStore.encoded())
+        PinContentState(
+            content: .image(baseImage),
+            annotationData: annotationStore.isEmpty ? nil : annotationStore.encoded()
+        )
     }
 
     func cursor(at point: NSPoint) -> NSCursor {
@@ -299,13 +252,15 @@ final class ImagePinView: NSView, PinContentDisplaying {
     }
 
     func editChromeItem() -> ChromeItem? {
-        ChromeItem(symbol: isAnnotating ? "checkmark" : "pencil",
-                   tooltip: isAnnotating ? "Done Editing" : "Annotate Image",
-                   action: { [weak self] in
-                       guard let self else { return }
-                       self.isAnnotating ? self.endEditing() : self.beginAnnotating()
-                   },
-                   isToggled: isAnnotating)
+        ChromeItem(
+            symbol: isAnnotating ? "checkmark" : "pencil",
+            tooltip: isAnnotating ? "Done Editing" : "Annotate Image",
+            action: { [weak self] in
+                guard let self else { return }
+                self.isAnnotating ? self.endEditing() : self.beginAnnotating()
+            },
+            isToggled: isAnnotating
+        )
     }
 
     func saveChromeItem() -> ChromeItem? {
@@ -365,56 +320,30 @@ final class ImagePinView: NSView, PinContentDisplaying {
 
     // MARK: - Export
 
-    /// Flattens crop + annotations onto the original pixels.
     func renderedImage() -> NSImage {
         canvas.commitTextEditor()
-        guard let baseCGImage else { return baseImage }
-        let source = sourceRect
-        guard source.width >= 1, source.height >= 1 else { return baseImage }
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(source.width.rounded()),
-            pixelsHigh: Int(source.height.rounded()),
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let context = NSGraphicsContext(bitmapImageRep: rep) else { return baseImage }
-        rep.size = source.size
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        context.cgContext.translateBy(x: -source.minX, y: -source.minY)
-        context.cgContext.draw(baseCGImage, in: CGRect(origin: .zero, size: pixelSize))
-        AnnotationRenderer.draw(annotationStore.annotations, imageSize: pixelSize, effects: effects, in: context)
-        NSGraphicsContext.restoreGraphicsState()
-
-        let image = NSImage(size: source.size)
-        image.addRepresentation(rep)
-        return image
+        return ImageCompositor.renderFullImage(
+            baseImage: baseImage,
+            baseCGImage: baseCGImage,
+            annotations: annotationStore.annotations,
+            cropRect: annotationStore.cropRect,
+            effects: effects
+        )
     }
 
     func saveToFile() {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "Pinboard-\(formatter.string(from: Date())).png"
-        panel.canCreateDirectories = true
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
-            do {
-                guard let data = self.renderedImage().pngData() else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                try data.write(to: url, options: .atomic)
-            } catch {
-                NSAlert(error: error).runModal()
-            }
+        guard let data = renderedImage().pngData() else {
+            let alert = NSAlert()
+            alert.messageText = "Could Not Save Image"
+            alert.informativeText = "PNG encoding failed."
+            alert.runModal()
+            return
         }
+        PinFileExporter.save(
+            data: data,
+            fileExtension: "png",
+            allowedContentTypes: [.png],
+            failureTitle: "Could Not Save Image"
+        )
     }
 }
