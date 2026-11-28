@@ -170,7 +170,7 @@ final class MarkdownPinTests: XCTestCase {
     func testSwitchingRichTextWithHyperlinksToMarkdownPreservesLinkURLs() throws {
         let rich = NSMutableAttributedString(
             string: "Download from GitHub Releases or read Installation.",
-            attributes: ClipboardReader.defaultTextAttributes()
+            attributes: TextDefaults.attributes
         )
         let releasesRange = (rich.string as NSString).range(of: "GitHub Releases")
         let installRange = (rich.string as NSString).range(of: "Installation")
@@ -201,7 +201,7 @@ final class MarkdownPinTests: XCTestCase {
     }
 
     func testSavingRichPinAsMarkdownKeepsHyperlinks() throws {
-        let rich = NSMutableAttributedString(string: "Read the docs.", attributes: ClipboardReader.defaultTextAttributes())
+        let rich = NSMutableAttributedString(string: "Read the docs.", attributes: TextDefaults.attributes)
         rich.addAttribute(.link, value: URL(string: "https://example.com/docs")!,
                           range: (rich.string as NSString).range(of: "docs"))
         let pin = manager.createPin(content: .text(rich), textMode: .richText)

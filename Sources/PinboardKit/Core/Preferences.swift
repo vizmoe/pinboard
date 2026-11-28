@@ -63,6 +63,8 @@ final class Preferences: ObservableObject {
 
     private let defaults: UserDefaults
     private var isLoading = false
+    private var notificationSuppressionDepth = 0
+    private var hasPendingNotification = false
 
     @Published var showShadow: Bool = true { didSet { persist(showShadow, Key.shadow) } }
     @Published var placeNewWindowAtMouse: Bool = true { didSet { persist(placeNewWindowAtMouse, Key.placeAtMouse) } }
@@ -108,7 +110,26 @@ final class Preferences: ObservableObject {
         set { annotationColorHex = newValue.hexString }
     }
 
-    private init(defaults: UserDefaults = .standard) {
+    var hotkeyShortcut: Shortcut? {
+        guard hotkeyEnabled else { return nil }
+        return Shortcut(keyCode: hotkeyKeyCode, carbonModifiers: hotkeyModifiers)
+    }
+
+    /// Updates all hotkey preference keys atomically and posts a single
+    /// `Preferences.didChange` notification once every key is persisted.
+    func setHotkey(_ shortcut: Shortcut?) {
+        performBatchUpdate {
+            if let shortcut {
+                hotkeyKeyCode = shortcut.keyCode
+                hotkeyModifiers = shortcut.carbonModifiers
+                hotkeyEnabled = true
+            } else {
+                hotkeyEnabled = false
+            }
+        }
+    }
+
+    init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         isLoading = true
         if let value = defaults.object(forKey: Key.shadow) as? Bool { showShadow = value }
@@ -124,37 +145,34 @@ final class Preferences: ObservableObject {
         if let raw = defaults.string(forKey: Key.historyRetention), let value = HistoryRetention(rawValue: raw) { historyRetention = value }
         if let value = defaults.object(forKey: Key.historyCustomDays) as? Double { historyCustomDays = value }
         if defaults.object(forKey: Key.hotkeyEnabled) != nil { hotkeyEnabled = defaults.bool(forKey: Key.hotkeyEnabled) }
-        if let value = defaults.object(forKey: Key.hotkeyKeyCode) as? Int { hotkeyKeyCode = UInt32(value) }
-        if let value = defaults.object(forKey: Key.hotkeyModifiers) as? Int { hotkeyModifiers = UInt32(value) }
+        if let value = defaults.object(forKey: Key.hotkeyKeyCode) as? Int, let code = UInt32(exactly: value) {
+            hotkeyKeyCode = code
+        }
+        if let value = defaults.object(forKey: Key.hotkeyModifiers) as? Int, let mods = UInt32(exactly: value) {
+            hotkeyModifiers = mods
+        }
         isLoading = false
+    }
+
+    private func performBatchUpdate(_ updates: () -> Void) {
+        notificationSuppressionDepth += 1
+        defer {
+            notificationSuppressionDepth -= 1
+            if notificationSuppressionDepth == 0, hasPendingNotification {
+                hasPendingNotification = false
+                NotificationCenter.default.post(name: Preferences.didChange, object: self)
+            }
+        }
+        updates()
     }
 
     private func persist(_ value: Any, _ key: String) {
         guard !isLoading else { return }
         defaults.set(value, forKey: key)
-        NotificationCenter.default.post(name: Preferences.didChange, object: self)
-    }
-}
-
-extension NSColor {
-    convenience init?(hex: String) {
-        var text = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("#") { text.removeFirst() }
-        guard text.count == 6 || text.count == 8, let value = UInt64(text, radix: 16) else { return nil }
-        let hasAlpha = text.count == 8
-        let r = CGFloat((value >> (hasAlpha ? 24 : 16)) & 0xFF) / 255
-        let g = CGFloat((value >> (hasAlpha ? 16 : 8)) & 0xFF) / 255
-        let b = CGFloat((value >> (hasAlpha ? 8 : 0)) & 0xFF) / 255
-        let a = hasAlpha ? CGFloat(value & 0xFF) / 255 : 1
-        self.init(srgbRed: r, green: g, blue: b, alpha: a)
-    }
-
-    var hexString: String {
-        let color = usingColorSpace(.sRGB) ?? self
-        let r = Int((color.redComponent * 255).rounded())
-        let g = Int((color.greenComponent * 255).rounded())
-        let b = Int((color.blueComponent * 255).rounded())
-        let a = Int((color.alphaComponent * 255).rounded())
-        return a == 255 ? String(format: "#%02X%02X%02X", r, g, b) : String(format: "#%02X%02X%02X%02X", r, g, b, a)
+        if notificationSuppressionDepth > 0 {
+            hasPendingNotification = true
+        } else {
+            NotificationCenter.default.post(name: Preferences.didChange, object: self)
+        }
     }
 }

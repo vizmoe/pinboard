@@ -13,7 +13,7 @@ final class TextFormatToolbarTests: XCTestCase {
     }
 
     private func makeEditingPin() throws -> (TextPinView, TextFormatToolbar) {
-        let text = NSAttributedString(string: "Hello Pinboard", attributes: ClipboardReader.defaultTextAttributes())
+        let text = NSAttributedString(string: "Hello Pinboard", attributes: TextDefaults.attributes)
         let pin = manager.createPin(content: .text(text))
         let view = try XCTUnwrap(pin.contentView as? TextPinView)
         view.beginEditing(at: nil)

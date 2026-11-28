@@ -43,6 +43,7 @@ static int public_ipv6(const struct in6_addr *ip) {
 }
 
 int pinboard_image_address_is_public(const char *address) {
+    if (!address) return 0;
     struct in_addr v4;
     struct in6_addr v6;
     if (inet_pton(AF_INET, address, &v4) == 1) return public_ipv4(ntohl(v4.s_addr));
@@ -93,8 +94,10 @@ static size_t receive_bytes(char *incoming, size_t size, size_t count, void *con
 }
 
 int pinboard_download_image(const char *url, size_t limit, unsigned char **bytes, size_t *length) {
+    if (!bytes || !length) return CURLE_BAD_FUNCTION_ARGUMENT;
     *bytes = NULL;
     *length = 0;
+    if (!url || limit == 0 || limit > (size_t)INT64_MAX) return CURLE_BAD_FUNCTION_ARGUMENT;
     pthread_once(&curl_once, initialize_curl);
     if (curl_init_result != CURLE_OK) return curl_init_result;
     CURL *curl = curl_easy_init();

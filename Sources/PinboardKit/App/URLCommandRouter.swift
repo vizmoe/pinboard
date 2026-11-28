@@ -33,7 +33,7 @@ enum URLCommandRouter {
         if ["md", "markdown"].contains(ext),
            let source = try? String(contentsOf: url, encoding: .utf8),
            !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let attributed = NSAttributedString(string: source, attributes: ClipboardReader.defaultTextAttributes())
+            let attributed = NSAttributedString(string: source, attributes: TextDefaults.attributes)
             _ = manager.createPin(content: .text(attributed), textMode: .markdown)
             return true
         }
@@ -43,7 +43,7 @@ enum URLCommandRouter {
         }
         if let text = try? String(contentsOf: url, encoding: .utf8),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let attributed = NSAttributedString(string: text, attributes: ClipboardReader.defaultTextAttributes())
+            let attributed = NSAttributedString(string: text, attributes: TextDefaults.attributes)
             _ = manager.createPin(content: .text(attributed))
             return true
         }

@@ -81,26 +81,3 @@ enum MarkdownTheme: String, CaseIterable, Identifiable {
         static let blue = NSColor(rgb: 0x7FBBB3) // Links
     }
 }
-
-extension MarkdownRenderer.Style {
-    /// The colours a theme paints a rendered document with. The pin's paper is
-    /// not part of `Style` — it belongs to the pin body.
-    init(theme: MarkdownTheme) {
-        self.init()
-        textColor = theme.text
-        secondaryTextColor = theme.secondaryText
-        linkColor = theme.link
-        codeBackgroundColor = theme.codeBackground
-    }
-}
-
-private extension NSColor {
-    /// A palette colour from its published 0xRRGGBB value. Unlike
-    /// `init?(hex:)` this cannot fail, so the literals above stay exact.
-    convenience init(rgb: UInt32) {
-        self.init(srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255,
-                  green: CGFloat((rgb >> 8) & 0xFF) / 255,
-                  blue: CGFloat(rgb & 0xFF) / 255,
-                  alpha: 1)
-    }
-}

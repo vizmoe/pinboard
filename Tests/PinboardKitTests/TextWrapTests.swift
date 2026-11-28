@@ -12,7 +12,7 @@ final class TextWrapTests: XCTestCase {
 
     private func makeLongTextPin() throws -> (PinWindowController, TextPinView) {
         let body = String(repeating: "Pinboard soft wrap verification sentence. ", count: 12)
-        let text = NSAttributedString(string: body, attributes: ClipboardReader.defaultTextAttributes())
+        let text = NSAttributedString(string: body, attributes: TextDefaults.attributes)
         let pin = manager.createPin(content: .text(text))
         return (pin, try XCTUnwrap(pin.contentView as? TextPinView))
     }
