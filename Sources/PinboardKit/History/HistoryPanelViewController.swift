@@ -1,10 +1,8 @@
 import AppKit
 
-/// History navigation stays inside the floating status panel. The store remains the
+/// History navigation inside the floating status panel. The store remains the
 /// source of truth, including when a selected record disappears during an edit.
 final class HistoryPanelViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    /// Explicit view state of the history panel so list browsing, record detail
-    /// inspection, and destructive clear confirmation are mutually exclusive.
     enum ViewState: Equatable {
         case list
         case detail(HistoryRecord, isReadable: Bool)
@@ -19,18 +17,10 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     let searchField: NSSearchField = MenuBarSearchField()
     let tableView = NSTableView()
     let scrollView = NSScrollView()
-    let detailScrollView = NSScrollView()
-    let detailTextView: NSTextView = {
-        let storage = NSTextStorage()
-        let layout = NSLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: 280, height: CGFloat.greatestFiniteMagnitude))
-        container.widthTracksTextView = true
-        container.lineFragmentPadding = 0
-        storage.addLayoutManager(layout)
-        layout.addTextContainer(container)
-        return NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 40), textContainer: container)
-    }()
-    let detailImageView = NSImageView()
+    let detailView = HistoryDetailView()
+    var detailScrollView: NSScrollView { detailView.scrollView }
+    var detailTextView: NSTextView { detailView.textView }
+    var detailImageView: NSImageView { detailView.imageView }
     private(set) var records: [HistoryRecord] = []
     private(set) var viewState: ViewState = .list
     var isConfirmingClear: Bool { viewState == .confirmingClear }
@@ -38,10 +28,6 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     let footer = MenuBarPanelFooter()
     let emptyStateView = PanelEmptyStateView()
 
-    private let detailCard = DetailCardContainerView()
-    private let detailAmbientWell = AmbientImageWellView()
-    private let detailImageContainer = FlippedView()
-    private let errorIcon = NSImageView()
     private var backButton: PanelIconButton!
     private var detailButtons: [NSButton] = []
     private var confirmationButtons: [NSButton] = []
@@ -50,7 +36,6 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     private var updating = false
     private var listOrigin = NSPoint.zero
     private var listHeight: CGFloat = 0
-    private var detailHeight: CGFloat = 40
     private static let width: CGFloat = PanelLayoutMetrics.panelWidth
     private static let listTop: CGFloat = 90
     private static let noResultsHeight: CGFloat = 104
@@ -112,13 +97,11 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         tableView.delegate = self
         tableView.setAccessibilityLabel("Saved history")
 
-        for scroll in [scrollView, detailScrollView] {
-            scroll.drawsBackground = false
-            scroll.hasVerticalScroller = true
-            scroll.autohidesScrollers = true
-            scroll.scrollerStyle = .overlay
-            scroll.borderType = .noBorder
-        }
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.borderType = .noBorder
         scrollView.documentView = tableView
         scrollView.contentView.postsBoundsChangedNotifications = true
         scrollBoundsObserver = NotificationCenter.default.addObserver(
@@ -128,38 +111,6 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         ) { [weak self] _ in
             self?.syncHoveredRowWithPointer()
         }
-
-        detailTextView.isEditable = false
-        detailTextView.isSelectable = true
-        detailTextView.drawsBackground = false
-        detailTextView.isVerticallyResizable = true
-        detailTextView.isHorizontallyResizable = false
-        detailTextView.minSize = .zero
-        detailTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-        detailTextView.autoresizingMask = [.width]
-        detailTextView.textContainerInset = NSSize(width: 10, height: 8)
-        detailTextView.textContainer?.widthTracksTextView = true
-
-        detailAmbientWell.cornerRadius = 10.5
-        detailAmbientWell.isHidden = true
-
-        detailImageView.imageScaling = .scaleProportionallyUpOrDown
-        detailImageView.wantsLayer = true
-        detailImageView.layer?.cornerRadius = 6.5
-        detailImageView.layer?.cornerCurve = .continuous
-        detailImageView.layer?.masksToBounds = true
-        detailImageView.setAccessibilityLabel("Saved image preview")
-        detailImageContainer.addSubview(detailImageView)
-
-        detailCard.addSubview(detailAmbientWell)
-        detailCard.addSubview(detailScrollView)
-        detailCard.addSubview(errorIcon)
-
-        errorIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
-        errorIcon.contentTintColor = .secondaryLabelColor
-        errorIcon.toolTip = "Preview unavailable: this record's content could not be read."
-        errorIcon.setAccessibilityLabel(errorIcon.toolTip)
 
         backButton = button("Back", symbol: "chevron.left", action: #selector(back))
         backButton.toolTip = "Back to History"
@@ -180,11 +131,9 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         confirm.setAccessibilityLabel(explanation)
         confirmationButtons = [cancel, confirm]
 
-        [toolbar, searchField, scrollView, emptyStateView, detailCard, footer].forEach { root.addSubview($0) }
+        [toolbar, searchField, scrollView, emptyStateView, detailView, footer].forEach { root.addSubview($0) }
         root.onAppearanceChange = { [weak self] in self?.reloadHistory() }
-        root.onKeyEquivalent = { [weak self] event in
-            self?.handleKeyEquivalent(event) ?? false
-        }
+        root.onKeyEquivalent = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
     }
 
     private func layoutContent() {
@@ -198,16 +147,8 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
             ? NSRect(x: 0, y: 48, width: width, height: PanelEmptyStateView.preferredHeight)
             : NSRect(x: 0, y: 86, width: width, height: Self.noResultsHeight)
 
-        let cardHeight = errorIcon.isHidden ? detailHeight : 44
-        detailCard.frame = NSRect(x: 10, y: 56, width: width - 20, height: cardHeight)
-        detailAmbientWell.frame = detailCard.bounds
-        detailScrollView.frame = detailCard.bounds
-        errorIcon.frame = NSRect(
-            x: ((detailCard.bounds.width - 20) / 2).rounded(),
-            y: ((detailCard.bounds.height - 20) / 2).rounded(),
-            width: 20,
-            height: 20
-        )
+        detailView.frame = NSRect(x: 10, y: 56, width: width - 20, height: detailView.cardHeight)
+        detailView.layoutContent()
 
         footer.frame = NSRect(
             x: 0,
@@ -215,18 +156,6 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
             width: width,
             height: MenuBarPanelFooter.barHeight
         )
-
-        if detailScrollView.documentView === detailTextView, let container = detailTextView.textContainer {
-            let contentSize = detailScrollView.contentSize
-            let wrapWidth = max(contentSize.width - detailTextView.textContainerInset.width * 2, 1)
-            container.containerSize = NSSize(width: wrapWidth, height: .greatestFiniteMagnitude)
-            detailTextView.minSize = NSSize(width: 0, height: contentSize.height)
-            detailTextView.setFrameSize(NSSize(width: contentSize.width, height: detailTextView.frame.height))
-            detailTextView.layoutManager?.ensureLayout(for: container)
-            detailTextView.sizeToFit()
-        }
-        detailImageContainer.frame = detailScrollView.bounds
-        detailImageView.frame = detailImageContainer.bounds.insetBy(dx: 6, dy: 6)
     }
 
     override func viewWillAppear() { super.viewWillAppear(); reloadHistory() }
@@ -286,21 +215,25 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         tableView.reloadData()
         tableView.deselectAll(nil)
 
+        let hasAnyRecords = !(model?.records.isEmpty ?? true)
+        if isConfirmingClear && !hasAnyRecords { viewState = .list }
         let detail = isConfirmingClear ? nil : model?.record(for: model?.selection)
         let showingDetail = detail != nil
         let showingList = !showingDetail
-        let hasAnyRecords = !(model?.records.isEmpty ?? true)
 
-        detailCard.isHidden = !showingDetail
-        detailScrollView.isHidden = !showingDetail
-        detailAmbientWell.isHidden = true
-        errorIcon.isHidden = true
-
+        detailView.prepareForReload(visible: showingDetail)
         if isConfirmingClear {
             viewState = .confirmingClear
         } else if let detail {
-            view.effectiveAppearance.performAsCurrentDrawingAppearance { showDetail(detail) }
-            viewState = .detail(detail, isReadable: errorIcon.isHidden)
+            var readable = false
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                readable = detailView.display(
+                    state: model?.detail(for: detail),
+                    model: model,
+                    cardWidth: view.bounds.width - 20
+                )
+            }
+            viewState = .detail(detail, isReadable: readable)
         } else {
             viewState = .list
         }
@@ -314,31 +247,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         toolbar.refreshShortcutHint()
         clearButton.isEnabled = hasAnyRecords
 
-        let showsFooter: Bool
-        switch viewState {
-        case .confirmingClear:
-            showsFooter = true
-            footer.isDangerConfirmation = true
-            footer.setStatus("Clear all history?")
-            footer.setActions(confirmationButtons)
-        case .detail:
-            showsFooter = true
-            footer.isDangerConfirmation = false
-            footer.leadingView = backButton
-            footer.setActions(detailButtons)
-        case .list:
-            footer.isDangerConfirmation = false
-            if hasAnyRecords && !records.isEmpty {
-                showsFooter = true
-                footer.setStatus("\(records.count) \(records.count == 1 ? "item" : "items")")
-                footer.setActions([clearButton])
-            } else {
-                showsFooter = false
-                footer.setStatus(nil)
-                footer.leadingView = nil
-                footer.setActions([])
-            }
-        }
+        let showsFooter = configureFooter(hasAnyRecords: hasAnyRecords)
         footer.isHidden = !showsFooter
 
         searchField.isHidden = !showingList || !hasAnyRecords
@@ -353,33 +262,22 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         emptyStateView.isHidden = !showsEmptyState
         if showsEmptyState {
             if hasAnyRecords {
-                emptyStateView.configure(symbol: "magnifyingglass", title: "No Results",
-                                         message: "Nothing in history matches “\(model?.searchText ?? "")”.")
+                emptyStateView.configure(
+                    symbol: "magnifyingglass",
+                    title: "No Results",
+                    message: "Nothing in history matches “\(model?.searchText ?? "")”."
+                )
             } else {
-                emptyStateView.configure(symbol: "clock.arrow.circlepath", title: "No History",
-                                         message: "Every pin you create is saved here, with its latest edits.")
+                emptyStateView.configure(
+                    symbol: "clock.arrow.circlepath",
+                    title: "No History",
+                    message: "Every pin you create is saved here, with its latest edits."
+                )
             }
         }
 
-        let rowPitch: CGFloat = 50
-        listHeight = min(CGFloat(records.count) * rowPitch - (records.isEmpty ? 0 : 2), 298)
-
-        let footerReserve: CGFloat = showsFooter ? (6 + MenuBarPanelFooter.barHeight) : 8
-        let height: CGFloat
-        switch viewState {
-        case .detail(_, let isReadable):
-            let cardHeight = isReadable ? detailHeight : 44
-            height = 56 + cardHeight + 8 + MenuBarPanelFooter.barHeight
-        case .list, .confirmingClear:
-            if !hasAnyRecords {
-                height = 48 + PanelEmptyStateView.preferredHeight
-            } else if records.isEmpty {
-                height = 86 + Self.noResultsHeight + (showsFooter ? MenuBarPanelFooter.barHeight : 0)
-            } else {
-                height = Self.listTop + listHeight + footerReserve
-            }
-        }
-
+        listHeight = min(CGFloat(records.count) * 50 - (records.isEmpty ? 0 : 2), 298)
+        let height = panelHeight(hasAnyRecords: hasAnyRecords, showsFooter: showsFooter)
         let size = NSSize(width: Self.width, height: height)
         preferredContentSize = size
         if view.superview == nil { view.setFrameSize(size) }
@@ -392,56 +290,50 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func showDetail(_ record: HistoryRecord) {
-        guard let state = model?.detail(for: record) else { showUnreadable(); return }
-        switch state.content {
-        case .text(let text):
-            let display: NSAttributedString
-            switch state.textMode {
-            case .markdown:
-                display = MarkdownRenderer.render(text.string)
-            case .plainText:
-                display = NSAttributedString(string: text.string, attributes: TextDefaults.attributes)
-            case .richText:
-                display = text
+    private func configureFooter(hasAnyRecords: Bool) -> Bool {
+        switch viewState {
+        case .confirmingClear:
+            footer.isDangerConfirmation = true
+            footer.setStatus("Clear all history?")
+            footer.setActions(confirmationButtons)
+            return true
+        case .detail:
+            footer.isDangerConfirmation = false
+            footer.leadingView = backButton
+            footer.setActions(detailButtons)
+            return true
+        case .list:
+            footer.isDangerConfirmation = false
+            if hasAnyRecords && !records.isEmpty {
+                footer.setStatus("\(records.count) \(records.count == 1 ? "item" : "items")")
+                footer.setActions([clearButton])
+                return true
             }
-            detailAmbientWell.isHidden = true
-            detailTextView.textStorage?.setAttributedString(display)
-            detailTextView.setAccessibilityLabel("Saved text preview")
-            detailScrollView.documentView = detailTextView
-            if let container = detailTextView.textContainer, let layout = detailTextView.layoutManager {
-                let cardWidth = view.bounds.width - 20
-                let wrapWidth = max(1, cardWidth - detailTextView.textContainerInset.width * 2)
-                container.containerSize = NSSize(width: wrapWidth, height: .greatestFiniteMagnitude)
-                layout.ensureLayout(for: container)
-                detailHeight = min(224, max(40, ceil(layout.usedRect(for: container).height) + 16))
-            }
-        case .image:
-            let image: NSImage?
-            do {
-                image = try model?.renderedImage(from: state, fitting: NSSize(width: 800, height: 600))
-            } catch {
-                showUnreadable()
-                return
-            }
-            guard let image, image.size.width > 0 else {
-                showUnreadable()
-                return
-            }
-            detailAmbientWell.setAmbientSource(image)
-            detailAmbientWell.isHidden = false
-            detailImageView.image = image
-            detailScrollView.documentView = detailImageContainer
-            let cardWidth = view.bounds.width - 20
-            detailHeight = min(224, max(56, ceil((cardWidth - 12) * image.size.height / image.size.width) + 12))
+            footer.setStatus(nil)
+            footer.leadingView = nil
+            footer.setActions([])
+            return false
         }
     }
 
-    private func showUnreadable() {
-        detailAmbientWell.isHidden = true
-        detailScrollView.isHidden = true
-        errorIcon.isHidden = false
+    private func panelHeight(hasAnyRecords: Bool, showsFooter: Bool) -> CGFloat {
+        let footerReserve: CGFloat = showsFooter ? (6 + MenuBarPanelFooter.barHeight) : 8
+        switch viewState {
+        case .detail(_, let isReadable):
+            let cardHeight = isReadable ? detailView.preferredHeight : 44
+            return 56 + cardHeight + 8 + MenuBarPanelFooter.barHeight
+        case .list, .confirmingClear:
+            if !hasAnyRecords {
+                return 48 + PanelEmptyStateView.preferredHeight
+            }
+            if records.isEmpty {
+                return 86 + Self.noResultsHeight + (showsFooter ? MenuBarPanelFooter.barHeight : 0)
+            }
+            return Self.listTop + listHeight + footerReserve
+        }
     }
+
+    // MARK: - NSTableViewDataSource & NSTableViewDelegate
 
     private static func kindLabel(_ record: HistoryRecord) -> String {
         guard record.kind == .text else { return record.preview }
@@ -469,7 +361,8 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard records.indices.contains(row) else { return nil }
         let record = records[row]
-        let cell = HistoryRowView()
+        let cell = (tableView.makeView(withIdentifier: HistoryRowView.reuseIdentifier, owner: self) as? HistoryRowView)
+            ?? HistoryRowView()
         let text = record.kind == .text
             ? (record.text ?? "")
                 .replacingOccurrences(of: "\u{FFFC}", with: "")
@@ -477,11 +370,9 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
                 .joined(separator: " ")
             : ""
         let description = "\(record.preview), \(Self.kindLabel(record)), \(record.updatedAt.formatted(date: .abbreviated, time: .shortened))"
-        let image = record.kind == .image ? model?.store.image(id: record.id) : nil
+        let image = record.kind == .image ? model?.rowThumbnail(for: record.id) : nil
         let symbol = record.kind == .image ? "exclamationmark.triangle" : Self.textModeSymbol(record)
-        cell.onHoverEntered = { [weak self] entered in
-            self?.clearHoverExcept(entered)
-        }
+        cell.onHoverEntered = { [weak self] entered in self?.clearHoverExcept(entered) }
         cell.configure(
             recordID: record.id,
             isImage: record.kind == .image,
@@ -501,6 +392,8 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         reloadHistory()
         view.window?.makeFirstResponder(view)
     }
+
+    // MARK: - Search & keyboard
 
     func controlTextDidChange(_ notification: Notification) {
         model?.searchText = searchField.stringValue
@@ -531,12 +424,9 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
 
     func handleCancelOperation() {
         switch viewState {
-        case .confirmingClear:
-            cancelClear()
-        case .detail:
-            back()
-        case .list:
-            onDismiss?()
+        case .confirmingClear: cancelClear()
+        case .detail: back()
+        case .list: onDismiss?()
         }
     }
 
@@ -544,12 +434,9 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "f" {
             switch viewState {
-            case .confirmingClear:
-                cancelClear()
-            case .detail:
-                back()
-            case .list:
-                focusSearch()
+            case .confirmingClear: cancelClear()
+            case .detail: back()
+            case .list: focusSearch()
             }
             return true
         }
@@ -567,217 +454,17 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
     }
 
     @objc private func back() { model?.selection = nil; viewState = .list; reloadHistory(); focusSearch() }
-    @objc func requestClear() { clearHoverState(); viewState = .confirmingClear; reloadHistory(); view.window?.makeFirstResponder(view) }
+    @objc func requestClear() {
+        guard !(model?.records.isEmpty ?? true) else { return }
+        model?.selection = nil
+        clearHoverState()
+        viewState = .confirmingClear
+        reloadHistory()
+        view.window?.makeFirstResponder(view)
+    }
     @objc private func cancelClear() { viewState = .list; reloadHistory(); focusSearch() }
     @objc private func confirmClear() { viewState = .list; model?.clearAll(); reloadHistory(); focusSearch() }
     @objc private func pinAgain() { if let id = model?.selection { model?.pinAgain(id) } }
     @objc private func copyRecord() { if let id = model?.selection { model?.copy(id) } }
     @objc private func deleteRecord() { if let id = model?.selection { model?.delete(id); reloadHistory(); focusSearch() } }
-}
-
-private final class HistoryTableRowView: NSTableRowView {
-    override var isEmphasized: Bool {
-        get { false }
-        set {}
-    }
-}
-
-private final class DetailCardContainerView: NSView {
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        let dark = isDarkAppearance
-        layer?.backgroundColor = PanelRowStyle.tileFill(dark: dark).cgColor
-        layer?.borderWidth = 0.5
-        layer?.borderColor = PanelRowStyle.hairline(dark: dark).cgColor
-    }
-}
-
-/// One saved record: a flat row with a real image thumbnail or a text-mode tile
-/// plus the first lines of text. Pin Again / Copy appear on hover.
-final class HistoryRowView: NSTableCellView {
-    let previewView = PanelThumbnailView()
-    let titleLabel = NSTextField(wrappingLabelWithString: "")
-    let quickPinButton = PanelIconButton("Quick Pin", symbol: "pin")
-    let quickCopyButton = PanelIconButton("Quick Copy", symbol: "doc.on.doc")
-    var onHoverEntered: ((HistoryRowView) -> Void)?
-
-    private let iconTile = NSView()
-    private let iconView = NSImageView()
-    private let hoverPill = HoverActionPillView()
-
-    private var recordID: UUID?
-    private var hasValidImage = false
-    private var hovered = false
-    private var hoverTracking: NSTrackingArea?
-    private var onQuickPin: ((UUID) -> Void)?
-    private var onQuickCopy: ((UUID) -> Void)?
-
-    private static let inset: CGFloat = 6
-    private static let thumbHeight: CGFloat = 38
-    private static let actionsWidth: CGFloat = 56
-
-    var isHovered: Bool {
-        get { hovered }
-        set {
-            guard hovered != newValue else { return }
-            hovered = newValue
-            if !newValue {
-                quickPinButton.clearHover()
-                quickCopyButton.clearHover()
-            }
-            hoverPill.isHidden = !hovered
-            needsLayout = true
-            needsDisplay = true
-        }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = PanelRowStyle.cornerRadius
-        layer?.cornerCurve = .continuous
-
-        previewView.cornerRadius = 6
-
-        iconTile.wantsLayer = true
-        iconTile.layer?.cornerRadius = 8
-        iconTile.layer?.cornerCurve = .continuous
-        iconView.imageScaling = .scaleProportionallyDown
-        iconView.contentTintColor = .secondaryLabelColor
-        iconTile.addSubview(iconView)
-
-        titleLabel.font = PanelRowStyle.titleFont
-        titleLabel.textColor = .labelColor
-        titleLabel.maximumNumberOfLines = 2
-        titleLabel.lineBreakMode = .byWordWrapping
-        titleLabel.cell?.truncatesLastVisibleLine = true
-
-        quickPinButton.toolTip = "Pin Again"
-        quickPinButton.setAccessibilityLabel("Pin Again")
-        quickPinButton.target = self
-        quickPinButton.action = #selector(quickPin)
-
-        quickCopyButton.toolTip = "Copy"
-        quickCopyButton.setAccessibilityLabel("Copy")
-        quickCopyButton.target = self
-        quickCopyButton.action = #selector(quickCopy)
-
-        hoverPill.addSubview(quickPinButton)
-        hoverPill.addSubview(quickCopyButton)
-        hoverPill.isHidden = true
-
-        [previewView, iconTile, titleLabel, hoverPill].forEach { addSubview($0) }
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        hoverTracking = installHoverTrackingArea(replacing: hoverTracking)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onHoverEntered?(self)
-        isHovered = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-    }
-
-    override func updateLayer() {
-        let dark = isDarkAppearance
-        layer?.backgroundColor = hovered ? PanelRowStyle.hoverFill(dark: dark).cgColor : NSColor.clear.cgColor
-        iconTile.layer?.backgroundColor = PanelRowStyle.tileFill(dark: dark).cgColor
-    }
-
-    func configure(
-        recordID: UUID,
-        isImage: Bool,
-        text: String,
-        image: NSImage?,
-        symbol: String,
-        accessibilityDescription: String,
-        onQuickPin: @escaping (UUID) -> Void,
-        onQuickCopy: @escaping (UUID) -> Void
-    ) {
-        self.recordID = recordID
-        self.hasValidImage = isImage && image != nil
-        self.onQuickPin = onQuickPin
-        self.onQuickCopy = onQuickCopy
-
-        titleLabel.stringValue = text
-        titleLabel.isHidden = isImage || text.isEmpty
-        toolTip = accessibilityDescription
-        setAccessibilityLabel(accessibilityDescription)
-
-        previewView.isHidden = !hasValidImage
-        previewView.image = hasValidImage ? image : nil
-        iconTile.isHidden = hasValidImage
-        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-
-        quickPinButton.setAccessibilityLabel("Pin Again: \(accessibilityDescription)")
-        quickCopyButton.setAccessibilityLabel("Copy: \(accessibilityDescription)")
-        needsLayout = true
-        needsDisplay = true
-    }
-
-    override func layout() {
-        super.layout()
-        let inset = Self.inset
-        let thumbHeight = Self.thumbHeight
-        let thumbY = ((bounds.height - thumbHeight) / 2).rounded()
-
-        hoverPill.frame = NSRect(
-            x: bounds.width - Self.actionsWidth - inset,
-            y: ((bounds.height - 26) / 2).rounded(),
-            width: Self.actionsWidth,
-            height: 26
-        )
-        quickPinButton.frame = NSRect(x: 0, y: 0, width: 26, height: 26)
-        quickCopyButton.frame = NSRect(x: 30, y: 0, width: 26, height: 26)
-
-        if hasValidImage {
-            let maxWidth = bounds.width - inset * 2 - Self.actionsWidth - 8
-            let width = PanelThumbnailView.fittedWidth(for: previewView.image, height: thumbHeight, maxWidth: maxWidth)
-            previewView.frame = NSRect(x: inset + 2, y: thumbY, width: width, height: thumbHeight)
-        } else {
-            let tile = NSRect(x: inset + 2, y: ((bounds.height - 32) / 2).rounded(), width: 32, height: 32)
-            iconTile.frame = tile
-            iconView.frame = iconTile.bounds.insetBy(dx: 8, dy: 8)
-
-            let labelX = tile.maxX + 10
-            let trailing: CGFloat = hovered ? Self.actionsWidth + inset + 6 : 10
-            let labelWidth = max(0, bounds.width - labelX - trailing)
-            let measured = titleLabel.cell?.cellSize(
-                forBounds: NSRect(x: 0, y: 0, width: labelWidth, height: 36)
-            ).height ?? 16
-            let height = min(36, ceil(measured))
-            titleLabel.frame = NSRect(
-                x: labelX, y: ((bounds.height - height) / 2).rounded(), width: labelWidth, height: height
-            )
-        }
-    }
-
-    @objc private func quickPin() {
-        if let recordID { onQuickPin?(recordID) }
-    }
-
-    @objc private func quickCopy() {
-        if let recordID { onQuickCopy?(recordID) }
-    }
 }
