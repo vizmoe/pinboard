@@ -17,9 +17,6 @@ final class PinRootView: NSView {
     /// keeps the standard text background.
     var themedBackground: NSColor? { didSet { needsDisplay = true } }
 
-    /// Transparent pins paint a barely visible wash while the pointer is over
-    /// them or they are being edited, so the window bounds stay discoverable.
-    var usesHoverBackground = false { didSet { needsDisplay = true } }
     var isEditingContent = false {
         didSet {
             if isPointerInside {
@@ -217,9 +214,7 @@ final class PinRootView: NSView {
 
     /// The colour the pin body paints right now.
     var effectiveBackgroundColor: NSColor {
-        if drawsBackground { return themedBackground ?? .textBackgroundColor }
-        guard usesHoverBackground, isPointerInside || isEditingContent else { return .clear }
-        return NSColor.labelColor.withAlphaComponent(0.07)
+        drawsBackground ? (themedBackground ?? .textBackgroundColor) : .clear
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -276,11 +271,13 @@ final class PinRootView: NSView {
     }
 
     func resetPointerState() {
-        guard isPointerInside else { return }
+        let hadTransientFeedback = zoomBadgeState != .hidden
+        guard isPointerInside || hadTransientFeedback else { return }
+        let wasInside = isPointerInside
         isPointerInside = false
         setChromeVisible(false, animated: false)
         needsDisplay = true
-        WindowInteraction.applyCursor(.arrow)
+        if wasInside { WindowInteraction.applyCursor(.arrow) }
     }
 
     private func updateCursor(for event: NSEvent) {
@@ -302,7 +299,7 @@ final class PinRootView: NSView {
 
     override func magnify(with event: NSEvent) {
         guard let pinController else { return }
-        (pinController.manager ?? .shared).handleResponderMagnify(event, for: pinController)
+        pinController.manager?.handleResponderMagnify(event, for: pinController)
     }
 
     // MARK: - Hit testing & mouse
@@ -328,6 +325,7 @@ final class PinRootView: NSView {
             pinController?.beginResize(edge: edge)
         } else {
             WindowInteraction.move(window: window, dragCursor: .closedHand, endCursor: cursor(at: point))
+            pinController?.noteFrameMoved()
         }
     }
 

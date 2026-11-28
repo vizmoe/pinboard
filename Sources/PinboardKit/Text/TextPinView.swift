@@ -65,6 +65,20 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate {
     private var inFlightAttachments: Set<ObjectIdentifier> = []
 
     var minimumPinSize: CGSize { CGSize(width: 140, height: 56) }
+    var preferredPaperColor: NSColor? {
+        textMode == .markdown ? markdownTheme.background : nil
+    }
+
+    func didInstallInWindow(imageLoader: RemoteImageFetching) {
+        self.imageLoader = imageLoader
+        resolveDeferredImages()
+    }
+
+    func applyPreferences(_ preferences: Preferences) -> Bool {
+        guard !hasExplicitTextMode, textMode != preferences.textMode else { return false }
+        setTextMode(preferences.textMode, explicit: false)
+        return true
+    }
 
     var previewTitle: String { menuSummary(attachmentText: "Image") ?? "Empty Text" }
     var menuPreviewText: String? { menuSummary(attachmentText: "") }

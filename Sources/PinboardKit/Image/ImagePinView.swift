@@ -18,6 +18,8 @@ final class ImagePinView: NSView, PinContentDisplaying {
     private(set) var isAnnotating = false
 
     var minimumPinSize: CGSize { CGSize(width: 60, height: 40) }
+    var supportsZoom: Bool { true }
+    var hasOpaqueIntrinsicContent: Bool { true }
 
     var previewTitle: String {
         "\(annotationStore.isEmpty ? "Image" : "Annotated Image") · \(Int(sourceRect.width)) × \(Int(sourceRect.height))"
@@ -127,11 +129,12 @@ final class ImagePinView: NSView, PinContentDisplaying {
             return
         }
         WindowInteraction.move(window: window, dragCursor: .closedHand, endCursor: .openHand)
+        pinController?.noteFrameMoved()
     }
 
     override func magnify(with event: NSEvent) {
         guard let pinController else { return }
-        (pinController.manager ?? .shared).handleResponderMagnify(event, for: pinController)
+        pinController.manager?.handleResponderMagnify(event, for: pinController)
     }
 
     // MARK: - Annotation mode
