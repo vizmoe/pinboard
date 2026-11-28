@@ -280,7 +280,7 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate {
         case .plainText, .markdown:
             let source = isEditing ? textView.string : sourceText
             return NSAttributedString(string: source,
-                                      attributes: ClipboardReader.defaultTextAttributes())
+                                      attributes: TextDefaults.attributes)
         }
     }
 
@@ -362,13 +362,13 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate {
             return oldMode == .markdown
                 ? MarkdownRenderer.render(content.string)
                 : NSAttributedString(string: content.string,
-                                     attributes: ClipboardReader.defaultTextAttributes())
+                                     attributes: TextDefaults.attributes)
         case .plainText:
             return NSAttributedString(string: content.string,
-                                      attributes: ClipboardReader.defaultTextAttributes())
+                                      attributes: TextDefaults.attributes)
         case .markdown:
             return NSAttributedString(string: markdownSource(from: content),
-                                      attributes: ClipboardReader.defaultTextAttributes())
+                                      attributes: TextDefaults.attributes)
         }
     }
 
@@ -482,14 +482,14 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate {
             textView.textStorage?.setAttributedString(styled)
             textView.typingAttributes = styled.length > 0
                 ? styled.attributes(at: styled.length - 1, effectiveRange: nil)
-                : ClipboardReader.defaultTextAttributes()
+                : TextDefaults.attributes
         case .plainText:
             sourceText = attributed.string
             textView.textStorage?.setAttributedString(
                 NSAttributedString(string: sourceText,
-                                   attributes: ClipboardReader.defaultTextAttributes())
+                                   attributes: TextDefaults.attributes)
             )
-            textView.typingAttributes = ClipboardReader.defaultTextAttributes()
+            textView.typingAttributes = TextDefaults.attributes
         case .markdown:
             sourceText = Self.markdownSource(from: attributed)
             textView.textStorage?.setAttributedString(

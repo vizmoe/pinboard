@@ -23,7 +23,7 @@ final class PinWindowManagerTests: XCTestCase {
     }
 
     private func textContent(_ string: String = "pin") -> PinContent {
-        .text(NSAttributedString(string: string, attributes: ClipboardReader.defaultTextAttributes()))
+        .text(NSAttributedString(string: string, attributes: TextDefaults.attributes))
     }
 
     func testCreateHideShowKeepsWindowsAlive() {

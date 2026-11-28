@@ -76,6 +76,10 @@ final class HistoryStore {
             return
         }
         records = ids.compactMap { name in
+            if name.hasPrefix(".staging-") {
+                try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+                return nil
+            }
             guard let id = UUID(uuidString: name) else { return nil }
             let file = directory.appendingPathComponent(name).appendingPathComponent("record.json")
             guard let data = try? Data(contentsOf: file),
@@ -98,23 +102,16 @@ final class HistoryStore {
         switch record.kind {
         case .text:
             let mode = record.textMode ?? .richText
-            if let data = try? Data(contentsOf: dir.appendingPathComponent("content.rtfd")),
-               let text = NSAttributedString(rtfd: data, documentAttributes: nil) {
-                return PinContentState(content: .text(text), textMode: mode)
+            let rtfd = try? Data(contentsOf: dir.appendingPathComponent("content.rtfd"))
+            let rtf = rtfd == nil ? (try? Data(contentsOf: dir.appendingPathComponent("content.rtf"))) : nil
+            guard let text = PinPayloadCodec.decodeText(rtfd: rtfd, rtf: rtf, plainText: record.text) else {
+                return nil
             }
-            if let data = try? Data(contentsOf: dir.appendingPathComponent("content.rtf")),
-               let text = NSAttributedString(rtf: data, documentAttributes: nil) {
-                return PinContentState(content: .text(text), textMode: mode)
-            }
-            if let plain = record.text {
-                return PinContentState(content: .text(NSAttributedString(string: plain, attributes: ClipboardReader.defaultTextAttributes())),
-                                       textMode: mode)
-            }
-            return nil
+            return PinContentState(content: .text(text), textMode: mode)
         case .image:
             do {
                 let data = try Data(contentsOf: dir.appendingPathComponent("image.png"))
-                guard let image = NSImage(data: data), image.isValid else {
+                guard let image = PinPayloadCodec.decodeImage(data) else {
                     throw SaveError.corruptPayload(.image)
                 }
                 let annotations = record.hasAnnotations
@@ -174,20 +171,17 @@ final class HistoryStore {
             record.textMode = textMode ?? record.textMode ?? .richText
             record.imagePixelSize = nil
             record.hasAnnotations = false
-            // Never downgrade attachments to RTF or mislabel RTF as RTFD.
-            if attributed.containsAttachments {
-                guard let data = attributed.rtfdRepresentation() else { throw SaveError.encodingFailed(.text) }
-                try data.write(to: staged.appendingPathComponent("content.rtfd"))
-            } else {
-                guard let data = attributed.rtfRepresentation() else { throw SaveError.encodingFailed(.text) }
-                try data.write(to: staged.appendingPathComponent("content.rtf"))
+            guard let encoded = PinPayloadCodec.encodeText(attributed) else { throw SaveError.encodingFailed(.text) }
+            switch encoded {
+            case .rtfd(let data): try data.write(to: staged.appendingPathComponent("content.rtfd"))
+            case .rtf(let data): try data.write(to: staged.appendingPathComponent("content.rtf"))
             }
         case .image(let image):
             record.text = nil
             record.textMode = nil
             record.imagePixelSize = image.pixelSize
             record.hasAnnotations = annotationData != nil
-            guard let png = image.pngData() else { throw SaveError.encodingFailed(.image) }
+            guard let png = PinPayloadCodec.encodeImage(image) else { throw SaveError.encodingFailed(.image) }
             try png.write(to: staged.appendingPathComponent("image.png"))
             if let annotationData {
                 try annotationData.write(to: staged.appendingPathComponent("annotations.json"))

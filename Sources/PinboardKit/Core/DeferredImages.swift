@@ -26,8 +26,10 @@ enum DeferredImages {
 
     /// `data:[<image/type>][;base64],<payload>`.
     static func dataURI(_ source: String) -> Data? {
-        guard let comma = source.firstIndex(of: ",") else { return nil }
-        let metadata = source[source.index(source.startIndex, offsetBy: 5)..<comma].lowercased()
+        guard source.lowercased().hasPrefix("data:"),
+              let prefixEnd = source.index(source.startIndex, offsetBy: 5, limitedBy: source.endIndex),
+              let comma = source[prefixEnd...].firstIndex(of: ",") else { return nil }
+        let metadata = source[prefixEnd..<comma].lowercased()
         guard metadata.hasPrefix("image/") else { return nil }
         let payload = String(source[source.index(after: comma)...])
         if metadata.hasSuffix(";base64") {

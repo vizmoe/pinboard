@@ -6,6 +6,8 @@ import AppKit
 enum TextDefaults {
     /// The default text size.
     static let fontSize: CGFloat = 14
+    /// Synthetic slant applied when a font family (e.g. PingFang SC) lacks an italic face.
+    static let italicObliqueness: CGFloat = 0.16
 
     /// PingFang SC is the macOS CJK face and covers Latin and Chinese alike;
     /// fall back to the system font if it is ever unavailable.
@@ -124,7 +126,7 @@ enum TextDefaults {
             guard wasItalic else { return }
             let resolvedIsItalic = concrete.fontDescriptor.symbolicTraits.contains(.italic)
             if !resolvedIsItalic {
-                mutable.addAttribute(.obliqueness, value: CGFloat(0.16), range: range)
+                mutable.addAttribute(.obliqueness, value: italicObliqueness, range: range)
             } else {
                 // Latin italic fonts (e.g. Georgia-Italic, Times-Italic) fall
                 // back to upright PingFang SC for CJK glyphs without applying
@@ -136,7 +138,7 @@ enum TextDefaults {
                 }
                 for cjkRange in cjkSubranges(in: nsString, range: range) {
                     mutable.addAttribute(.font, value: cjkFont, range: cjkRange)
-                    mutable.addAttribute(.obliqueness, value: CGFloat(0.16), range: cjkRange)
+                    mutable.addAttribute(.obliqueness, value: italicObliqueness, range: cjkRange)
                 }
             }
         }

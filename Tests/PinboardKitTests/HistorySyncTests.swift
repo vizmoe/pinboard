@@ -24,7 +24,7 @@ final class HistorySyncTests: XCTestCase {
     }
 
     private func makePin() throws -> PinWindowController {
-        let text = NSAttributedString(string: "original", attributes: ClipboardReader.defaultTextAttributes())
+        let text = NSAttributedString(string: "original", attributes: TextDefaults.attributes)
         return manager.createPin(content: .text(text))
     }
 

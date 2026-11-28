@@ -31,6 +31,10 @@ struct PinSnapshot: Codable {
     /// How `rtfData`/`plainText` are interpreted for text pins.
     var textMode: TextContentMode = .richText
 
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, rtfData, plainText, imageData, annotationData, frame, isHidden, opacity, textMode
+    }
+
     init(id: UUID, content: PinContent, frame: NSRect, isHidden: Bool, annotationData: Data? = nil,
          opacity: Double = 1.0, textMode: TextContentMode = .richText) {
         self.id = id
@@ -42,48 +46,37 @@ struct PinSnapshot: Codable {
         self.textMode = textMode
         switch content {
         case .text(let attributed):
-            rtfData = attributed.rtfdRepresentation() ?? attributed.rtfRepresentation()
+            rtfData = PinPayloadCodec.encodeText(attributed)?.data
             plainText = attributed.string
         case .image(let image):
-            imageData = image.pngData()
+            imageData = PinPayloadCodec.encodeImage(image)
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        kind = try container.decode(PinKind.self, forKey: .kind)
+        rtfData = try container.decodeIfPresent(Data.self, forKey: .rtfData)
+        plainText = try container.decodeIfPresent(String.self, forKey: .plainText)
+        imageData = try container.decodeIfPresent(Data.self, forKey: .imageData)
+        annotationData = try container.decodeIfPresent(Data.self, forKey: .annotationData)
+        frame = try container.decode(Rect.self, forKey: .frame)
+        isHidden = try container.decode(Bool.self, forKey: .isHidden)
+        opacity = try container.decode(Double.self, forKey: .opacity)
+        textMode = try container.decodeIfPresent(TextContentMode.self, forKey: .textMode) ?? .richText
     }
 
     func makeContent() -> PinContent? {
         switch kind {
         case .text:
-            if let rtfData {
-                if let text = NSAttributedString(rtfd: rtfData, documentAttributes: nil) { return .text(text) }
-                if let text = NSAttributedString(rtf: rtfData, documentAttributes: nil) { return .text(text) }
+            guard let text = PinPayloadCodec.decodeText(rtfd: rtfData, rtf: rtfData, plainText: plainText) else {
+                return nil
             }
-            if let plainText {
-                return .text(NSAttributedString(string: plainText, attributes: ClipboardReader.defaultTextAttributes()))
-            }
-            return nil
+            return .text(text)
         case .image:
-            guard let imageData, let image = NSImage(data: imageData) else { return nil }
+            guard let imageData, let image = PinPayloadCodec.decodeImage(imageData) else { return nil }
             return .image(image)
         }
-    }
-}
-
-extension NSImage {
-    /// Pixel dimensions of the best representation, independent of point size.
-    var pixelSize: CGSize {
-        let reps = representations.compactMap { $0 as? NSBitmapImageRep }
-        if let best = reps.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) {
-            return CGSize(width: best.pixelsWide, height: best.pixelsHigh)
-        }
-        if let rep = representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
-            return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
-        }
-        return size
-    }
-
-    func pngData() -> Data? {
-        guard let cgImage = cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        rep.size = size
-        return rep.representation(using: .png, properties: [:])
     }
 }

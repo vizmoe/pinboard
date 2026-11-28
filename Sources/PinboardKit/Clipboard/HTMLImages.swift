@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 
 /// Image references found in pasted HTML.
 ///
@@ -8,29 +8,43 @@ import AppKit
 /// markup would paste as an empty attachment. Pinboard parses the sources
 /// itself and resolves them once the pin exists.
 enum HTMLImages {
+    private static let tagPattern = try? NSRegularExpression(
+        pattern: #"<img\s[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let sourcePattern = try? NSRegularExpression(
+        pattern: #"(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        options: [.caseInsensitive]
+    )
+    private static let invisibleStyle = try? NSRegularExpression(
+        pattern: #"display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*(0+(\.0*)?|\.0+)\s*[;"']"#,
+        options: [.caseInsensitive]
+    )
+
     /// `src` values of `<img>` tags in document order, HTML entities decoded.
     ///
     /// Entries are nil for images the page never shows (`display: none`,
-    /// `visibility: hidden`, `opacity: 0`) — the position is kept so the
-    /// result stays aligned with the attachments the importer creates, and
-    /// the caller leaves those placeholders unresolved.
+    /// `visibility: hidden`, `opacity: 0`) so positions stay aligned with
+    /// the attachments the importer creates.
     static func sources(in html: Data) -> [String?] {
         guard let markup = String(data: html, encoding: .utf8)
                 ?? String(data: html, encoding: .isoLatin1),
-              markup.contains("<img") || markup.contains("<IMG") else {
+              markup.range(of: "<img", options: .caseInsensitive) != nil,
+              let tagPattern else {
             return []
         }
         let text = markup as NSString
-        return tagPattern.matches(in: markup, range: NSRange(location: 0, length: text.length)).compactMap { match in
+        var results: [String?] = []
+        for match in tagPattern.matches(in: markup, range: NSRange(location: 0, length: text.length)) {
             let tag = text.substring(with: match.range(at: 0))
-            guard let source = source(in: tag) else { return nil }
-            return isInvisible(tag) ? nil : decodeEntities(source)
+            guard let src = source(in: tag) else { continue }
+            results.append(isInvisible(tag) ? nil : decodeEntities(src))
         }
+        return results
     }
 
-    /// The tag's `src`, unescaped; nil when the tag has none (the importer
-    /// creates no attachment for those).
     private static func source(in tag: String) -> String? {
+        guard let sourcePattern else { return nil }
         let text = tag as NSString
         guard let match = sourcePattern.firstMatch(in: tag, range: NSRange(location: 0, length: text.length)) else {
             return nil
@@ -43,24 +57,11 @@ enum HTMLImages {
         return nil
     }
 
-    private static let tagPattern = try! NSRegularExpression(pattern: "<img\\s[^>]*>", options: [.caseInsensitive])
-    private static let sourcePattern = try! NSRegularExpression(
-        pattern: "src\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
-        options: [.caseInsensitive]
-    )
-
-    /// True when the tag's own style hides the image — chat and web apps ship
-    /// loading placeholders this way (`opacity: 0` until the real picture
-    /// arrives), and an importer that ignores CSS would otherwise pin them.
     static func isInvisible(_ tag: String) -> Bool {
-        guard tag.contains("style") || tag.contains("STYLE") else { return false }
+        guard tag.range(of: "style", options: .caseInsensitive) != nil,
+              let invisibleStyle else { return false }
         return invisibleStyle.firstMatch(in: tag, range: NSRange(location: 0, length: (tag as NSString).length)) != nil
     }
-
-    private static let invisibleStyle = try! NSRegularExpression(
-        pattern: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|opacity\\s*:\\s*(0+(\\.0*)?|\\.0+)\\s*[;\"']",
-        options: [.caseInsensitive]
-    )
 
     /// `&amp;` is decoded last so an escaped entity is not decoded twice.
     private static func decodeEntities(_ string: String) -> String {

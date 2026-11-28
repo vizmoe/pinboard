@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import SafeImageDownload
 
 protocol RemoteImageFetching {
@@ -14,6 +14,7 @@ final class RemoteImageLoader: RemoteImageFetching {
     static let shared = RemoteImageLoader()
 
     struct DownloadError: Error {
+        static let fileSizeExceededCode: Int32 = 63
         let code: Int32
     }
 
@@ -64,14 +65,14 @@ final class RemoteImageLoader: RemoteImageFetching {
             completion(cached as Data)
             return
         }
-        if pending[url] != nil {
-            // Re-renders share a request instead of spawning duplicate work.
-            guard pending[url]!.count < 64 else {
+        if var waiters = pending[url] {
+            guard waiters.count < 64 else {
                 NSLog("Pinboard image request has too many waiting displays")
                 completion(nil)
                 return
             }
-            pending[url]!.append(completion)
+            waiters.append(completion)
+            pending[url] = waiters
             return
         }
         guard pending.count < 64 else {
@@ -83,22 +84,24 @@ final class RemoteImageLoader: RemoteImageFetching {
         queue.addOperation { [self] in
             let result: Result<Data, Error> = Result {
                 let data = try download(url, maximumBytes)
-                guard data.count <= maximumBytes else { throw DownloadError(code: 63) }
+                guard data.count <= maximumBytes else {
+                    throw DownloadError(code: DownloadError.fileSizeExceededCode)
+                }
                 return data
             }
             DispatchQueue.main.async { [self] in
                 let data: Data?
                 switch result {
                 case .success(let bytes):
-                    cache.setObject(bytes as NSData, forKey: url as NSURL, cost: bytes.count)
+                    if !bytes.isEmpty {
+                        cache.setObject(bytes as NSData, forKey: url as NSURL, cost: bytes.count)
+                    }
                     data = bytes
                 case .failure(let error):
-                    // Display-only recovery: callers show alt text; history and
-                    // the Markdown source keep the URL for a later retry.
                     NSLog("Pinboard image download failed: %@", String(describing: error))
                     data = nil
                 }
-                let callbacks = pending.removeValue(forKey: url)!
+                let callbacks = pending.removeValue(forKey: url) ?? []
                 callbacks.forEach { $0(data) }
             }
         }

@@ -8,14 +8,23 @@ import cmark_gfm_extensions
 enum MarkdownRenderer {
     struct Style {
         var baseFont: NSFont = TextDefaults.font
-        var textColor: NSColor = .labelColor
-        var secondaryTextColor: NSColor = .secondaryLabelColor
-        var linkColor: NSColor = .linkColor
-        var codeBackgroundColor: NSColor = NSColor.labelColor.withAlphaComponent(0.08)
-        static let `default` = Style()
+        var textColor: NSColor
+        var secondaryTextColor: NSColor
+        var linkColor: NSColor
+        var codeBackgroundColor: NSColor
+
+        init(theme: MarkdownTheme = .standard) {
+            baseFont = TextDefaults.font
+            textColor = theme.text
+            secondaryTextColor = theme.secondaryText
+            linkColor = theme.link
+            codeBackgroundColor = theme.codeBackground
+        }
+
+        static let `default` = Style(theme: .standard)
     }
 
-    static let syntheticObliqueness: CGFloat = 0.2
+    static let syntheticObliqueness: CGFloat = TextDefaults.italicObliqueness
     private static let registerExtensions: Void = cmark_gfm_core_extensions_ensure_registered()
 
     static func render(_ source: String, style: Style = .default) -> NSAttributedString {
@@ -46,6 +55,10 @@ enum MarkdownRenderer {
         return result
     }
 
+    private static func cString(_ pointer: UnsafePointer<CChar>?) -> String {
+        pointer.map(String.init(cString:)) ?? ""
+    }
+
     static func font(from base: NSFont, bold: Bool, italic: Bool = false, size: CGFloat? = nil) -> NSFont {
         let pointSize = size ?? base.pointSize
         func resolve(_ traits: NSFontDescriptor.SymbolicTraits) -> NSFont? {
@@ -72,6 +85,10 @@ enum MarkdownRenderer {
             [.font: plainFont(style.baseFont), .foregroundColor: style.textColor]
         }
 
+        private var quoteBarAttributes: [NSAttributedString.Key: Any] {
+            [.font: plainFont(style.baseFont), .foregroundColor: style.secondaryTextColor]
+        }
+
         func finish() -> NSAttributedString {
             if output.length > 0, output.string.hasSuffix("\n"),
                (output.attribute(.paragraphStyle, at: output.length - 1, effectiveRange: nil)
@@ -82,8 +99,6 @@ enum MarkdownRenderer {
             return output
         }
 
-        /// The gap after the last block would only pad the pin's bottom edge,
-        /// so a single paragraph lays out exactly like rich and plain text.
         private func removeTrailingBlockSpacing() {
             guard lastBlockStart < output.length else { return }
             let last = NSRange(location: lastBlockStart, length: output.length - lastBlockStart)
@@ -104,7 +119,7 @@ enum MarkdownRenderer {
                 for child in children(of: node) { append(child, indent: indent, quoteDepth: quoteDepth + 1) }
                 return
             }
-            if String(cString: cmark_node_get_type_string(node)) == "table" {
+            if cString(cmark_node_get_type_string(node)) == "table" {
                 appendTable(node)
                 return
             }
@@ -112,12 +127,11 @@ enum MarkdownRenderer {
             var base = attributes
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = TextDefaults.paragraphStyle.lineSpacing
-            // Blocks are joined by a single newline; this gap keeps them apart.
             paragraph.paragraphSpacing = 7
             let content: NSMutableAttributedString
             switch type {
             case CMARK_NODE_HEADING:
-                let level = Int(cmark_node_get_heading_level(node))
+                let level = min(max(Int(cmark_node_get_heading_level(node)), 1), 6)
                 let deltas: [CGFloat] = [7, 4, 2.5, 1, 0, -1]
                 base[.font] = font(from: style.baseFont, bold: true, size: style.baseFont.pointSize + deltas[level - 1])
                 content = inlineChildren(node, attributes: base)
@@ -126,7 +140,7 @@ enum MarkdownRenderer {
             case CMARK_NODE_CODE_BLOCK:
                 base[.font] = TextDefaults.monospacedFont.withSize(style.baseFont.pointSize * 0.95)
                 base[.backgroundColor] = style.codeBackgroundColor
-                var text = String(cString: cmark_node_get_literal(node))
+                var text = cString(cmark_node_get_literal(node))
                 if text.hasSuffix("\n") { text.removeLast() }
                 content = NSMutableAttributedString(string: text, attributes: base)
                 paragraph.paragraphSpacingBefore = 4
@@ -136,7 +150,7 @@ enum MarkdownRenderer {
                 content = NSMutableAttributedString(string: String(repeating: "─", count: 32), attributes: base)
             case CMARK_NODE_HTML_BLOCK:
                 content = NSMutableAttributedString(
-                    string: String(cString: cmark_node_get_literal(node)).trimmingCharacters(in: .newlines), attributes: base)
+                    string: cString(cmark_node_get_literal(node)).trimmingCharacters(in: .newlines), attributes: base)
             case CMARK_NODE_PARAGRAPH:
                 content = inlineChildren(node, attributes: base)
             default:
@@ -152,7 +166,7 @@ enum MarkdownRenderer {
                                        range: NSRange(location: 0, length: quote.utf16.count))
                 for index in stride(from: content.length - 1, through: 0, by: -1) {
                     if (content.string as NSString).character(at: index) == 10 {
-                        content.insert(NSAttributedString(string: quote, attributes: attributes), at: index + 1)
+                        content.insert(NSAttributedString(string: quote, attributes: quoteBarAttributes), at: index + 1)
                     }
                 }
             }
@@ -174,7 +188,7 @@ enum MarkdownRenderer {
             let ordered = cmark_node_get_list_type(list) == CMARK_ORDERED_LIST
             let start = Int(cmark_node_get_list_start(list))
             for (index, item) in children(of: list).enumerated() {
-                let task = String(cString: cmark_node_get_type_string(item)) == "tasklist"
+                let task = cString(cmark_node_get_type_string(item)) == "tasklist"
                 let checked = task && cmark_gfm_extensions_get_tasklist_item_checked(item)
                 let marker = task ? (checked ? "☑ " : "☐ ") : (ordered ? "\(start + index). " : "• ")
                 let startOffset = output.length
@@ -189,15 +203,15 @@ enum MarkdownRenderer {
             }
         }
 
-        /// Shared table blocks preserve empty cells, column alignment and
-        /// wrapping without fixed tab stops drifting between rows.
         private func appendTable(_ table: Node) {
+            let columnCount = Int(cmark_gfm_extensions_get_table_columns(table))
+            guard columnCount > 0 else { return }
             let grid = NSTextTable()
-            grid.numberOfColumns = Int(cmark_gfm_extensions_get_table_columns(table))
+            grid.numberOfColumns = columnCount
             grid.layoutAlgorithm = .automaticLayoutAlgorithm
             grid.collapsesBorders = true
             grid.setValue(100, type: .percentageValueType, for: .width)
-            let alignments = cmark_gfm_extensions_get_table_alignments(table)!
+            let alignments = cmark_gfm_extensions_get_table_alignments(table)
             for (rowIndex, row) in children(of: table).enumerated() {
                 for (column, cell) in children(of: row).enumerated() {
                     let block = NSTextTableBlock(table: grid, startingRow: rowIndex, rowSpan: 1,
@@ -208,7 +222,8 @@ enum MarkdownRenderer {
                     if rowIndex == 0 { block.backgroundColor = style.codeBackgroundColor }
                     let paragraph = NSMutableParagraphStyle()
                     paragraph.textBlocks = [block]
-                    switch alignments[column] {
+                    let alignmentByte: UInt8 = (alignments != nil && column < columnCount) ? alignments![column] : 0
+                    switch alignmentByte {
                     case 99: paragraph.alignment = .center // c
                     case 114: paragraph.alignment = .right // r
                     default: paragraph.alignment = .left
@@ -234,33 +249,33 @@ enum MarkdownRenderer {
             let type = cmark_node_get_type(node)
             switch type {
             case CMARK_NODE_TEXT, CMARK_NODE_HTML_INLINE:
-                return NSAttributedString(string: String(cString: cmark_node_get_literal(node)), attributes: attrs)
+                return NSAttributedString(string: cString(cmark_node_get_literal(node)), attributes: attrs)
             case CMARK_NODE_SOFTBREAK, CMARK_NODE_LINEBREAK:
                 return NSAttributedString(string: "\n", attributes: attrs)
             case CMARK_NODE_CODE:
                 attrs[.font] = TextDefaults.monospacedFont.withSize(style.baseFont.pointSize * 0.95)
                 attrs[.backgroundColor] = style.codeBackgroundColor
-                return NSAttributedString(string: String(cString: cmark_node_get_literal(node)), attributes: attrs)
+                return NSAttributedString(string: cString(cmark_node_get_literal(node)), attributes: attrs)
             case CMARK_NODE_STRONG, CMARK_NODE_EMPH:
-                let base = attrs[.font] as! NSFont
+                let base = (attrs[.font] as? NSFont) ?? plainFont(style.baseFont)
                 let traits = base.fontDescriptor.symbolicTraits
                 let italic = type == CMARK_NODE_EMPH || traits.contains(.italic) || attrs[.obliqueness] != nil
                 let resolved = font(from: base, bold: type == CMARK_NODE_STRONG || traits.contains(.bold), italic: italic)
                 attrs[.font] = resolved
                 if italic, !resolved.fontDescriptor.symbolicTraits.contains(.italic) { attrs[.obliqueness] = syntheticObliqueness }
             case CMARK_NODE_LINK:
-                attrs[.link] = String(cString: cmark_node_get_url(node))
+                attrs[.link] = cString(cmark_node_get_url(node))
                 attrs[.foregroundColor] = style.linkColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
             case CMARK_NODE_IMAGE:
                 let result = NSMutableAttributedString(attachment: NSTextAttachment())
-                attrs[DeferredImages.sourceAttribute] = String(cString: cmark_node_get_url(node))
+                attrs[DeferredImages.sourceAttribute] = cString(cmark_node_get_url(node))
                 let alt = inlineChildren(node, attributes: attributes).string
                 if !alt.isEmpty { attrs[DeferredImages.altAttribute] = alt }
                 result.addAttributes(attrs, range: result.fullRange)
                 return result
             default:
-                if String(cString: cmark_node_get_type_string(node)) == "strikethrough" {
+                if cString(cmark_node_get_type_string(node)) == "strikethrough" {
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
             }
