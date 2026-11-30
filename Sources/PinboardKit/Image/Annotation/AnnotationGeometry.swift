@@ -113,6 +113,10 @@ enum AnnotationGeometry {
         }
     }
 
+    static func redactionBrushWidth(for lineWidth: CGFloat) -> CGFloat {
+        max(lineWidth * 5, 16)
+    }
+
     static func boundingBox(
         for annotation: Annotation,
         textSizer: (Annotation) -> CGSize
@@ -134,6 +138,12 @@ enum AnnotationGeometry {
         case .highlight where annotation.effectiveHighlightMode == .freehand:
             let pad = max(annotation.style.lineWidth * 2, 8)
             return boundingRect(for: annotation).insetBy(dx: -pad, dy: -pad)
+        case .blur where annotation.effectiveRedactionShape == .freehand,
+             .mosaic where annotation.effectiveRedactionShape == .freehand:
+            let pad = redactionBrushWidth(for: annotation.style.lineWidth) / 2
+            return boundingRect(for: annotation).insetBy(dx: -pad, dy: -pad)
+        case .blur, .mosaic:
+            return boundingRect(for: annotation)
         default:
             return boundingRect(for: annotation).insetBy(dx: -annotation.style.lineWidth, dy: -annotation.style.lineWidth)
         }
@@ -152,6 +162,12 @@ enum AnnotationGeometry {
             }
         case .highlight where annotation.effectiveHighlightMode == .freehand:
             let tolerance = max(annotation.style.lineWidth * 2, 10)
+            return zip(annotation.points, annotation.points.dropFirst()).contains {
+                distance(from: point, toSegment: $0, $1) <= tolerance
+            }
+        case .blur where annotation.effectiveRedactionShape == .freehand,
+             .mosaic where annotation.effectiveRedactionShape == .freehand:
+            let tolerance = max(redactionBrushWidth(for: annotation.style.lineWidth) / 2, 10)
             return zip(annotation.points, annotation.points.dropFirst()).contains {
                 distance(from: point, toSegment: $0, $1) <= tolerance
             }
@@ -182,16 +198,60 @@ enum AnnotationGeometry {
             return [annotation.points[0], annotation.points[1], arrowMidpoint(points: annotation.points)]
         case .highlight where annotation.effectiveHighlightMode == .freehand:
             return []
+        case .blur where annotation.effectiveRedactionShape == .freehand,
+             .mosaic where annotation.effectiveRedactionShape == .freehand:
+            return []
         case .rectangle, .ellipse, .highlight, .blur, .mosaic, .spotlight:
             let rect = annotation.rect
             return [
                 CGPoint(x: rect.minX, y: rect.minY),
                 CGPoint(x: rect.maxX, y: rect.minY),
                 CGPoint(x: rect.maxX, y: rect.maxY),
-                CGPoint(x: rect.minX, y: rect.maxY)
+                CGPoint(x: rect.minX, y: rect.maxY),
+                CGPoint(x: rect.midX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.midY),
+                CGPoint(x: rect.midX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.midY)
             ]
         default:
             return []
+        }
+    }
+
+    static func resizedRectPoints(
+        for rect: CGRect,
+        handle: Int,
+        to point: CGPoint,
+        tool: AnnotationTool,
+        constrain: Bool
+    ) -> [CGPoint] {
+        switch handle {
+        case 0:
+            let fixed = CGPoint(x: rect.maxX, y: rect.maxY)
+            let target = constrain ? constrainedEndpoint(for: tool, from: fixed, to: point) : point
+            return [fixed, target]
+        case 1:
+            let fixed = CGPoint(x: rect.minX, y: rect.maxY)
+            let target = constrain ? constrainedEndpoint(for: tool, from: fixed, to: point) : point
+            return [fixed, target]
+        case 2:
+            let fixed = CGPoint(x: rect.minX, y: rect.minY)
+            let target = constrain ? constrainedEndpoint(for: tool, from: fixed, to: point) : point
+            return [fixed, target]
+        case 3:
+            let fixed = CGPoint(x: rect.maxX, y: rect.minY)
+            let target = constrain ? constrainedEndpoint(for: tool, from: fixed, to: point) : point
+            return [fixed, target]
+        case 4:
+            return [CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: point.y)]
+        case 5:
+            return [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: point.x, y: rect.maxY)]
+        case 6:
+            return [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: point.y)]
+        case 7:
+            return [CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: point.x, y: rect.maxY)]
+        default:
+            return [rect.origin, CGPoint(x: rect.maxX, y: rect.maxY)]
         }
     }
 
@@ -200,6 +260,9 @@ enum AnnotationGeometry {
         case .freehand:
             return annotation.points.count >= 2
         case .highlight where annotation.effectiveHighlightMode == .freehand:
+            return annotation.points.count >= 2
+        case .blur where annotation.effectiveRedactionShape == .freehand,
+             .mosaic where annotation.effectiveRedactionShape == .freehand:
             return annotation.points.count >= 2
         case .line, .arrow:
             guard annotation.points.count >= 2 else { return false }

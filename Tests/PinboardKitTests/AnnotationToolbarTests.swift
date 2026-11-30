@@ -216,9 +216,9 @@ final class AnnotationToolbarTests: XCTestCase {
         let toolbar = try XCTUnwrap(view.annotationToolbar)
         let properties = try XCTUnwrap(toolbar.stack.arrangedSubviews.last as? NSStackView)
         let segmentedControls = properties.arrangedSubviews.compactMap { $0 as? NSSegmentedControl }
-        XCTAssertEqual(segmentedControls.count, 3)
-        let spotlightControl = segmentedControls[1]
-        let highlightControl = segmentedControls[2]
+        XCTAssertEqual(segmentedControls.count, 4)
+        let spotlightControl = segmentedControls[2]
+        let highlightControl = segmentedControls[3]
 
         canvas.tool = .spotlight
         toolbar.syncSelection()
@@ -262,9 +262,12 @@ final class AnnotationToolbarTests: XCTestCase {
             ("counter", { canvas.tool = .counter }),
             ("highlight-rect", { canvas.style.highlightMode = .rectangle; canvas.tool = .highlight }),
             ("highlight-freehand", { canvas.style.highlightMode = .freehand; canvas.tool = .highlight }),
-            ("redact-mosaic", { canvas.style.redactionStyle = .mosaic; canvas.tool = .mosaic }),
-            ("redact-blur", { canvas.style.redactionStyle = .blur; canvas.tool = .mosaic }),
-            ("redact-solid", { canvas.style.redactionStyle = .solid; canvas.tool = .blur }),
+            ("redact-mosaic", { canvas.style.redactionStyle = .mosaic; canvas.style.redactionShape = .rectangle; canvas.tool = .mosaic }),
+            ("redact-blur", { canvas.style.redactionStyle = .blur; canvas.style.redactionShape = .rectangle; canvas.tool = .mosaic }),
+            ("redact-solid", { canvas.style.redactionStyle = .solid; canvas.style.redactionShape = .rectangle; canvas.tool = .blur }),
+            ("redact-mosaic-brush", { canvas.style.redactionStyle = .mosaic; canvas.style.redactionShape = .freehand; canvas.tool = .mosaic }),
+            ("redact-blur-brush", { canvas.style.redactionStyle = .blur; canvas.style.redactionShape = .freehand; canvas.tool = .mosaic }),
+            ("redact-solid-brush", { canvas.style.redactionStyle = .solid; canvas.style.redactionShape = .freehand; canvas.tool = .blur }),
             ("spotlight", { canvas.tool = .spotlight })
         ]
 

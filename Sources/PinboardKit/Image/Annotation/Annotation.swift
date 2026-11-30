@@ -91,6 +91,11 @@ enum AnnotationRedactionStyle: String, Codable, CaseIterable {
     case solid
 }
 
+enum AnnotationRedactionShape: String, Codable, CaseIterable {
+    case rectangle
+    case freehand
+}
+
 enum AnnotationTextStyle: String, Codable, CaseIterable {
     case standard
     case box
@@ -114,6 +119,7 @@ struct AnnotationStyle: Codable, Equatable {
     /// Optional so payloads written before font support still decode.
     var fontName: String?
     var redactionStyle: AnnotationRedactionStyle?
+    var redactionShape: AnnotationRedactionShape?
     var textStyle: AnnotationTextStyle?
     var spotlightShape: AnnotationSpotlightShape?
     var highlightMode: AnnotationHighlightMode?
@@ -151,6 +157,10 @@ struct Annotation: Codable, Identifiable, Equatable {
     var effectiveRedactionStyle: AnnotationRedactionStyle {
         if let redactionStyle = style.redactionStyle { return redactionStyle }
         return tool == .blur ? .solid : .mosaic
+    }
+
+    var effectiveRedactionShape: AnnotationRedactionShape {
+        style.redactionShape ?? (points.count > 2 ? .freehand : .rectangle)
     }
 
     var effectiveTextStyle: AnnotationTextStyle {

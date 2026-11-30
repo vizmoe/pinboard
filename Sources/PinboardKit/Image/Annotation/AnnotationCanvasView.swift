@@ -204,11 +204,28 @@ final class AnnotationCanvasView: NSView {
         store.annotations.reversed().first { $0.hitTest(point, textSizer: AnnotationRenderer.textSize) }
     }
 
-    private func handleIndex(at point: CGPoint, for annotation: Annotation) -> Int? {
-        AnnotationGeometry.selectionHandles(for: annotation).firstIndex {
-            let handle = viewPoint(from: $0)
-            return hypot(handle.x - point.x, handle.y - point.y) <= 7
+    func visibleSelectionHandles(for annotation: Annotation) -> [(index: Int, point: CGPoint)] {
+        let handles = AnnotationGeometry.selectionHandles(for: annotation)
+        guard handles.count == 8 else {
+            return handles.enumerated().map { ($0.offset, viewPoint(from: $0.element)) }
         }
+        let viewBox = viewRect(from: annotation.rect)
+        var visible: [(index: Int, point: CGPoint)] = (0..<4).map { ($0, viewPoint(from: handles[$0])) }
+        if viewBox.width >= 24 {
+            visible.append((4, viewPoint(from: handles[4])))
+            visible.append((6, viewPoint(from: handles[6])))
+        }
+        if viewBox.height >= 24 {
+            visible.append((5, viewPoint(from: handles[5])))
+            visible.append((7, viewPoint(from: handles[7])))
+        }
+        return visible
+    }
+
+    private func handleIndex(at point: CGPoint, for annotation: Annotation) -> Int? {
+        visibleSelectionHandles(for: annotation).first {
+            hypot($0.point.x - point.x, $0.point.y - point.y) <= 7
+        }?.index
     }
 
     // MARK: - Mutations, selection & keyboard
