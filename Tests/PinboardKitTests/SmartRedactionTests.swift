@@ -1,0 +1,351 @@
+import AppKit
+import CoreImage
+import CoreText
+import XCTest
+@testable import PinboardKit
+
+final class SmartRedactionTests: XCTestCase {
+    private var manager: PinWindowManager { .shared }
+
+    override func tearDown() {
+        manager.closeAll()
+        super.tearDown()
+    }
+
+    // MARK: - Helpers
+
+    private func makeDocumentImage(width: Int = 820, height: Int = 520) throws -> (NSImage, CGImage) {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let ciContext = CIContext(options: [.useSoftwareRenderer: true])
+        if let qrFilter = CIFilter(name: "CIQRCodeGenerator") {
+            qrFilter.setValue(Data("https://example.com/secret-token".utf8), forKey: "inputMessage")
+            qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+            if let output = qrFilter.outputImage?.transformed(by: CGAffineTransform(scaleX: 5, y: 5)),
+               let cgQR = ciContext.createCGImage(output, from: output.extent) {
+                ctx.interpolationQuality = .none
+                ctx.draw(cgQR, in: CGRect(x: 40, y: 40, width: 150, height: 150))
+            }
+        }
+        if let barFilter = CIFilter(name: "CICode128BarcodeGenerator") {
+            barFilter.setValue(Data("ABC-123456".utf8), forKey: "inputMessage")
+            if let output = barFilter.outputImage?.transformed(by: CGAffineTransform(scaleX: 2, y: 2)),
+               let cgBar = ciContext.createCGImage(output, from: output.extent) {
+                ctx.interpolationQuality = .none
+                ctx.draw(cgBar, in: CGRect(x: 260, y: 60, width: 280, height: 100))
+            }
+        }
+
+        let font = CTFontCreateWithName("PingFangSC-Regular" as CFString, 26, nil)
+        let lines: [(String, CGFloat)] = [
+            ("姓名：李小明", 440),
+            ("Name: Alice Johnson", 390),
+            ("Email: alice@example.com", 340),
+            ("您的验证码是 482910，5分钟内有效", 290),
+            ("Verification code: 739 204", 240)
+        ]
+        for (str, y) in lines {
+            let attr = CFAttributedStringCreate(nil, str as CFString, [
+                kCTFontAttributeName: font,
+                kCTForegroundColorAttributeName: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ] as CFDictionary)!
+            ctx.textPosition = CGPoint(x: 40, y: y)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        }
+
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let bitmapRep = NSBitmapImageRep(cgImage: cgImage)
+        bitmapRep.size = CGSize(width: width, height: height)
+        let nsImage = NSImage(size: bitmapRep.size)
+        nsImage.addRepresentation(bitmapRep)
+        return (nsImage, cgImage)
+    }
+
+    private func syntheticLine(_ text: String, rect: CGRect) -> RecognizedTextLine {
+        RecognizedTextLine(text: text, boundingBox: rect) { range in
+            let total = max(text.count, 1)
+            let startOffset = text.distance(from: text.startIndex, to: range.lowerBound)
+            let length = max(text.distance(from: range.lowerBound, to: range.upperBound), 1)
+            let charWidth = rect.width / CGFloat(total)
+            return CGRect(
+                x: rect.minX + CGFloat(startOffset) * charWidth,
+                y: rect.minY,
+                width: CGFloat(length) * charWidth,
+                height: rect.height
+            )
+        }
+    }
+
+    // MARK: - Tests
+
+    func testCategorySymbolsAndDefaultSelection() {
+        for category in SmartRedactionCategory.allCases {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: category.symbol, accessibilityDescription: category.title),
+                "\(category.rawValue) symbol \(category.symbol) must exist in SF Symbols"
+            )
+        }
+        XCTAssertTrue(SmartRedactionCategory.defaultSelected.contains(.qrCode))
+        XCTAssertTrue(SmartRedactionCategory.defaultSelected.contains(.barcode))
+        XCTAssertTrue(SmartRedactionCategory.defaultSelected.contains(.name))
+        XCTAssertTrue(SmartRedactionCategory.defaultSelected.contains(.email))
+        XCTAssertTrue(SmartRedactionCategory.defaultSelected.contains(.verificationCode))
+        XCTAssertFalse(SmartRedactionCategory.defaultSelected.contains(.text),
+                       "All Text must be opt-in so sensitive auto-redaction does not mask every word by default")
+    }
+
+    func testClassifierDetectsEmailsNamesVerificationCodesAndAllTextWithPrecision() {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let lines: [RecognizedTextLine] = [
+            syntheticLine("姓名：李小明", rect: CGRect(x: 40, y: 520, width: 160, height: 26)),
+            syntheticLine("收件人：王芳", rect: CGRect(x: 40, y: 480, width: 160, height: 26)),
+            syntheticLine("From: Alice Johnson <alice.wang+tag@sub.example.com>", rect: CGRect(x: 40, y: 440, width: 520, height: 24)),
+            syntheticLine("您的验证码是 482910，5分钟内有效", rect: CGRect(x: 40, y: 400, width: 380, height: 26)),
+            syntheticLine("G-849201 is your Google verification code", rect: CGRect(x: 40, y: 360, width: 420, height: 24)),
+            // Cross-line OTP: label above standalone code
+            syntheticLine("Your verification code", rect: CGRect(x: 40, y: 300, width: 220, height: 24)),
+            syntheticLine("592814", rect: CGRect(x: 40, y: 262, width: 110, height: 28)),
+            // Cross-line table name: label to the left of standalone Chinese name
+            syntheticLine("姓名", rect: CGRect(x: 40, y: 210, width: 50, height: 24)),
+            syntheticLine("陈晨", rect: CGRect(x: 130, y: 210, width: 50, height: 24)),
+            // Standalone authenticator 2FA code
+            syntheticLine("482 910", rect: CGRect(x: 40, y: 160, width: 100, height: 26)),
+            // Negative controls (should NOT match verificationCode or name)
+            syntheticLine("Date: 2026-11-30 14:30 Total: $19.99", rect: CGRect(x: 40, y: 110, width: 360, height: 24)),
+            syntheticLine("Settings · Cancel · Delete", rect: CGRect(x: 40, y: 70, width: 240, height: 24))
+        ]
+
+        let candidates = SmartRedactionClassifier.classify(lines: lines, bounds: bounds)
+        let result = SmartRedactionScanResult(candidates: candidates)
+
+        let emails = result.activeCandidates(for: [.email]).compactMap(\.matchedText)
+        XCTAssertEqual(emails, ["alice.wang+tag@sub.example.com"])
+
+        let codes = Set(result.activeCandidates(for: [.verificationCode]).compactMap(\.matchedText))
+        XCTAssertTrue(codes.contains("482910"), "Chinese same-line OTP: \(codes)")
+        XCTAssertTrue(codes.contains("G-849201"), "Prefixed English OTP: \(codes)")
+        XCTAssertTrue(codes.contains("592814"), "Cross-line OTP below label: \(codes)")
+        XCTAssertTrue(codes.contains("482 910"), "Standalone 2FA code: \(codes)")
+        XCTAssertFalse(codes.contains("2026"), "Year must not match as verification code")
+        XCTAssertFalse(codes.contains("14:30"), "Time must not match as verification code")
+
+        let names = Set(result.activeCandidates(for: [.name]).compactMap(\.matchedText))
+        XCTAssertTrue(names.contains("李小明"), "Labeled Chinese name: \(names)")
+        XCTAssertTrue(names.contains("王芳"), "Recipient Chinese name: \(names)")
+        XCTAssertTrue(names.contains("Alice Johnson"), "English From name: \(names)")
+        XCTAssertTrue(names.contains("陈晨"), "Cross-line adjacent table name: \(names)")
+        XCTAssertFalse(names.contains("Settings"), "UI keyword must not match as name")
+        XCTAssertFalse(names.contains("Cancel"), "UI keyword must not match as name")
+
+        XCTAssertEqual(result.count(for: .text), lines.count)
+
+        // Coalescing removes smaller contained boxes when All Text is also selected
+        let emailAndTextRects = result.coalescedRects(for: [.email, .text])
+        XCTAssertEqual(emailAndTextRects.count, lines.count,
+                       "Email box already contained inside its All Text line must be coalesced")
+    }
+
+    func testVisionDetectorFindsQRBarcodeNameEmailCodeAndTextOnRealBitmap() throws {
+        let (_, cgImage) = try makeDocumentImage()
+        let result = try SmartRedactionDetector.detect(in: cgImage)
+
+        let qrCandidates = result.activeCandidates(for: [.qrCode])
+        XCTAssertEqual(qrCandidates.count, 1, "Must detect QR code via Vision")
+        XCTAssertTrue(qrCandidates[0].rect.intersects(CGRect(x: 40, y: 40, width: 150, height: 150)))
+
+        let barcodeCandidates = result.activeCandidates(for: [.barcode])
+        XCTAssertEqual(barcodeCandidates.count, 1, "Must detect Code128 barcode via Vision")
+        XCTAssertTrue(barcodeCandidates[0].rect.intersects(CGRect(x: 260, y: 60, width: 280, height: 100)))
+
+        let emailCandidates = result.activeCandidates(for: [.email])
+        XCTAssertEqual(emailCandidates.count, 1, "Must detect email address from OCR")
+        XCTAssertEqual(emailCandidates[0].matchedText, "alice@example.com")
+
+        let nameCandidates = result.activeCandidates(for: [.name])
+        let matchedNames = Set(nameCandidates.compactMap(\.matchedText))
+        XCTAssertTrue(matchedNames.contains("李小明"), "Must detect Chinese name: \(matchedNames)")
+        XCTAssertTrue(matchedNames.contains("Alice Johnson"), "Must detect English name: \(matchedNames)")
+
+        let codeCandidates = result.activeCandidates(for: [.verificationCode])
+        let matchedCodes = Set(codeCandidates.compactMap(\.matchedText))
+        XCTAssertTrue(matchedCodes.contains("482910"), "Must detect Chinese verification code: \(matchedCodes)")
+        XCTAssertTrue(matchedCodes.contains("739 204"), "Must detect English spaced verification code: \(matchedCodes)")
+
+        XCTAssertGreaterThanOrEqual(result.count(for: .text), 5)
+    }
+
+    func testVisionDetectorRespectsCropRectAndMapsCoordinatesToFullImageSpace() throws {
+        let (_, cgImage) = try makeDocumentImage()
+        // Crop to bottom-left quadrant containing ONLY the QR code (40..190, 40..190), excluding barcode (x: 260..540) and upper text (y >= 240)
+        let crop = CGRect(x: 20, y: 20, width: 200, height: 200)
+        let result = try SmartRedactionDetector.detect(in: cgImage, cropRect: crop)
+
+        let qrs = result.activeCandidates(for: [.qrCode])
+        XCTAssertEqual(qrs.count, 1)
+        XCTAssertTrue(crop.contains(qrs[0].rect), "Detected QR rect \(qrs[0].rect) must stay in full-image coordinates inside crop \(crop)")
+        XCTAssertTrue(qrs[0].rect.intersects(CGRect(x: 40, y: 40, width: 150, height: 150)))
+        XCTAssertTrue(result.activeCandidates(for: [.barcode]).isEmpty, "Barcode outside cropRect must be ignored")
+        XCTAssertTrue(result.activeCandidates(for: [.email]).isEmpty, "Text outside cropRect must be ignored")
+    }
+
+    func testAnnotationStoreAddBatchIsSingleUndoStepAndFiresOnChangeOnce() {
+        let store = AnnotationStore()
+        var changeCalls = 0
+        var observedGroupingLevel: Int?
+        var observedCanUndo: Bool?
+        store.onChange = {
+            changeCalls += 1
+            observedGroupingLevel = store.undoManager.groupingLevel
+            observedCanUndo = store.undoManager.canUndo
+        }
+
+        let batch = [
+            Annotation(tool: .mosaic, points: [CGPoint(x: 10, y: 10), CGPoint(x: 80, y: 40)], style: .current()),
+            Annotation(tool: .mosaic, points: [CGPoint(x: 10, y: 60), CGPoint(x: 120, y: 90)], style: .current()),
+            Annotation(tool: .mosaic, points: [CGPoint(x: 10, y: 110), CGPoint(x: 90, y: 140)], style: .current())
+        ]
+        store.addBatch(batch, actionName: "Auto Redact")
+
+        XCTAssertEqual(store.annotations.count, 3)
+        XCTAssertEqual(changeCalls, 1)
+        XCTAssertEqual(observedGroupingLevel, 0)
+        XCTAssertEqual(observedCanUndo, true)
+
+        store.undoManager.undo()
+        XCTAssertTrue(store.annotations.isEmpty, "One undo must revert the entire auto-redaction batch")
+
+        store.undoManager.redo()
+        XCTAssertEqual(store.annotations, batch)
+    }
+
+    func testAutoRedactWorkflowAppliesEditableBatchAndContextMenuEntryEntersEditMode() throws {
+        let (nsImage, cgImage) = try makeDocumentImage()
+        let pin = manager.createPin(content: .image(nsImage))
+        let view = try XCTUnwrap(pin.contentView as? ImagePinView)
+
+        XCTAssertTrue(
+            view.contextMenuItems().contains { $0.title.contains("Auto Redact") },
+            "Idle image pin context menu must expose Auto Redact entry"
+        )
+
+        view.beginAutoRedacting()
+        XCTAssertTrue(view.isAnnotating)
+        let canvas = try XCTUnwrap(view.subviews.compactMap { $0 as? AnnotationCanvasView }.first)
+        XCTAssertTrue(canvas.tool.isRedaction)
+
+        let toolbar = try XCTUnwrap(view.annotationToolbar)
+        let state = AnnotationToolbarState.compute(
+            tool: .mosaic, activeAnnotation: nil, defaultStyle: canvas.style,
+            canUndo: false, canRedo: false, hasSelection: false
+        )
+        XCTAssertFalse(state.isAutoRedactButtonHidden)
+        XCTAssertNotNil(toolbar.autoRedactButton)
+
+        // Apply batch redactions from real Vision detection (passing pin.baseImage.pixelSize)
+        let scan = try SmartRedactionDetector.detect(in: cgImage, imageSize: view.baseImage.pixelSize)
+        let rects = scan.coalescedRects(for: SmartRedactionCategory.defaultSelected)
+        XCTAssertGreaterThanOrEqual(rects.count, 5)
+
+        // Also verify scaled imageSize mapping (e.g. 2x Retina NSImage backed by 1x CGImage)
+        let scaledSize = CGSize(width: CGFloat(cgImage.width) * 2, height: CGFloat(cgImage.height) * 2)
+        let scaledScan = try SmartRedactionDetector.detect(in: cgImage, imageSize: scaledSize)
+        let scaledQR = try XCTUnwrap(scaledScan.activeCandidates(for: [.qrCode]).first)
+        XCTAssertTrue(scaledQR.rect.intersects(CGRect(x: 80, y: 80, width: 300, height: 300)),
+                      "Detected coordinates must scale into annotation imageSize space")
+
+        canvas.redactionPreviewRects = rects
+        XCTAssertEqual(canvas.redactionPreviewRects.count, rects.count)
+
+        canvas.applyBatchRedaction(
+            rects: rects,
+            redactionStyle: .solid,
+            colorHex: "#000000",
+            lineWidth: 4
+        )
+        XCTAssertTrue(canvas.redactionPreviewRects.isEmpty, "Applying batch clears preview overlay")
+        XCTAssertEqual(view.annotationStore.annotations.count, rects.count)
+        XCTAssertTrue(view.annotationStore.annotations.allSatisfy { $0.effectiveRedactionStyle == .solid })
+
+        // Verify exported pixels inside the QR code center are now opaque black
+        let exported = view.renderedImage()
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(exported.pngData())))
+        let qrCenter = try XCTUnwrap(rep.colorAt(x: 115, y: 520 - 115)?.usingColorSpace(.sRGB))
+        XCTAssertLessThan(qrCenter.redComponent, 0.05)
+        XCTAssertLessThan(qrCenter.greenComponent, 0.05)
+        XCTAssertLessThan(qrCenter.blueComponent, 0.05)
+
+        // Individual auto-redacted region remains selectable and recolorable in edit mode
+        let firstID = try XCTUnwrap(view.annotationStore.annotations.first?.id)
+        canvas.selectAnnotation(id: firstID)
+        canvas.updateSelectedStyle { $0.colorHex = "#FFFFFF" }
+        XCTAssertEqual(view.annotationStore.annotation(with: firstID)?.style.colorHex, "#FFFFFF")
+
+        // Closing edit mode clears any preview and hides popover cleanly
+        canvas.redactionPreviewRects = rects
+        view.endEditing()
+        XCTAssertTrue(canvas.redactionPreviewRects.isEmpty)
+    }
+
+    func testAutoRedactPopoverViewStateTransitionsAndStyleSync() throws {
+        let popoverView = AutoRedactPopoverView()
+        var toggled: (SmartRedactionCategory, Bool)?
+        var applied = false
+        var pickedStyle: AnnotationRedactionStyle?
+        var pickedColor: NSColor?
+        popoverView.onCategoryToggle = { toggled = ($0, $1) }
+        popoverView.onApply = { applied = true }
+        popoverView.onStyleChange = { pickedStyle = $0 }
+        popoverView.onColorChange = { pickedColor = $0 }
+
+        let result = SmartRedactionScanResult(candidates: [
+            SmartRedactionCandidate(category: .qrCode, rect: CGRect(x: 10, y: 10, width: 80, height: 80)),
+            SmartRedactionCandidate(category: .email, rect: CGRect(x: 10, y: 120, width: 160, height: 22), matchedText: "a@b.co")
+        ])
+        popoverView.showResult(result, selectedCategories: SmartRedactionCategory.defaultSelected, coalescedCount: 2)
+        popoverView.syncStyle(.solid, color: .black)
+
+        func collect<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            var found: [T] = []
+            if let match = root as? T { found.append(match) }
+            for child in root.subviews { found.append(contentsOf: collect(type, in: child)) }
+            return found
+        }
+
+        let buttons = collect(NSButton.self, in: popoverView)
+        let applyButton = try XCTUnwrap(buttons.first { $0.title == "Redact 2 Items" })
+        XCTAssertTrue(applyButton.isEnabled)
+        applyButton.performClick(nil)
+        XCTAssertTrue(applied)
+
+        let qrCheckbox = try XCTUnwrap(buttons.first { $0.tag == 0 && $0.title.isEmpty && !($0 is PresetSwatch) })
+        XCTAssertTrue(qrCheckbox.isEnabled)
+        qrCheckbox.performClick(nil)
+        XCTAssertEqual(toggled?.0, .qrCode)
+        XCTAssertEqual(toggled?.1, false)
+
+        let styleControl = try XCTUnwrap(collect(NSSegmentedControl.self, in: popoverView).first)
+        XCTAssertEqual(styleControl.selectedSegment, 2)
+        styleControl.selectedSegment = 1
+        XCTAssertTrue(styleControl.sendAction(styleControl.action, to: styleControl.target))
+        XCTAssertEqual(pickedStyle, .blur)
+
+        let swatches = collect(PresetSwatch.self, in: popoverView)
+        XCTAssertFalse(swatches.isEmpty)
+        swatches[0].performClick(nil)
+        XCTAssertNotNil(pickedColor)
+
+        popoverView.showResult(SmartRedactionScanResult(candidates: []), selectedCategories: SmartRedactionCategory.defaultSelected, coalescedCount: 0)
+        XCTAssertFalse(applyButton.isEnabled)
+    }
+}

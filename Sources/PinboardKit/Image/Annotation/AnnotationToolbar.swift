@@ -12,6 +12,7 @@ final class AnnotationToolbar: AttachedToolbar {
     private let properties = NSStackView()
     private let redactionModeControl = FirstMouseSegmentedControl()
     private let redactionShapeControl = FirstMouseSegmentedControl()
+    let autoRedactButton = FirstMouseButton()
     private let spotlightShapeControl = FirstMouseSegmentedControl()
     private let highlightModeControl = FirstMouseSegmentedControl()
     private let textStyleControl = FirstMouseSegmentedControl()
@@ -37,11 +38,13 @@ final class AnnotationToolbar: AttachedToolbar {
 
     private weak var canvas: AnnotationCanvasView?
     private weak var pin: ImagePinView?
+    private var autoRedactController: AutoRedactPopoverController?
 
     init(canvas: AnnotationCanvasView, pin: ImagePinView) {
         self.canvas = canvas
         self.pin = pin
         super.init(orientation: .vertical)
+        self.autoRedactController = AutoRedactPopoverController(canvas: canvas, pin: pin, toolbar: self)
         canvas.onSelectionChange = { [weak self] in self?.syncSelection() }
         buildItems()
         finalizeLayout()
@@ -180,6 +183,22 @@ final class AnnotationToolbar: AttachedToolbar {
         widthSlider.translatesAutoresizingMaskIntoConstraints = false
         widthSlider.widthAnchor.constraint(equalToConstant: 70).isActive = true
 
+        autoRedactButton.title = "Auto"
+        autoRedactButton.bezelStyle = .rounded
+        autoRedactButton.controlSize = .small
+        autoRedactButton.font = .systemFont(ofSize: 11, weight: .medium)
+        autoRedactButton.imagePosition = .imageLeading
+        autoRedactButton.image = NSImage(
+            systemSymbolName: "sparkles",
+            accessibilityDescription: "Auto Redact"
+        )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        autoRedactButton.toolTip = "Auto Redact (QR, Barcodes, Names, Emails, Codes, Text)"
+        autoRedactButton.target = self
+        autoRedactButton.action = #selector(toggleAutoRedact)
+        autoRedactButton.translatesAutoresizingMaskIntoConstraints = false
+        autoRedactButton.setContentHuggingPriority(.required, for: .horizontal)
+        autoRedactButton.isHidden = true
+
         properties.orientation = .horizontal
         properties.alignment = .centerY
         properties.distribution = .fill
@@ -192,6 +211,7 @@ final class AnnotationToolbar: AttachedToolbar {
         properties.addArrangedSubview(colorSwatch)
         properties.addArrangedSubview(fontControls)
         properties.addArrangedSubview(widthSlider)
+        properties.addArrangedSubview(autoRedactButton)
     }
 
     @objc private func undoGroupClosed() { syncSelection() }
@@ -203,6 +223,7 @@ final class AnnotationToolbar: AttachedToolbar {
 
     override func hide() {
         colorSwatch.stopPicking()
+        autoRedactController?.dismiss()
         super.hide()
     }
 
@@ -235,6 +256,8 @@ final class AnnotationToolbar: AttachedToolbar {
         if !state.isRedactionControlHidden { redactionModeControl.selectedSegment = state.redactionSegment }
         redactionShapeControl.isHidden = state.isRedactionShapeControlHidden
         if !state.isRedactionShapeControlHidden { redactionShapeControl.selectedSegment = state.redactionShapeSegment }
+        autoRedactButton.isHidden = state.isAutoRedactButtonHidden
+        if state.isAutoRedactButtonHidden { autoRedactController?.dismiss() }
         spotlightShapeControl.isHidden = state.isSpotlightControlHidden
         if !state.isSpotlightControlHidden { spotlightShapeControl.selectedSegment = state.spotlightSegment }
         highlightModeControl.isHidden = state.isHighlightControlHidden
@@ -276,21 +299,19 @@ final class AnnotationToolbar: AttachedToolbar {
     }
 
     @objc private func redactionModeChanged() {
+        let styleChoice: AnnotationRedactionStyle
+        switch redactionModeControl.selectedSegment {
+        case 1: styleChoice = .blur
+        case 2: styleChoice = .solid
+        default: styleChoice = .mosaic
+        }
+        applyRedactionStyle(styleChoice)
+    }
+
+    func applyRedactionStyle(_ styleChoice: AnnotationRedactionStyle) {
         guard let canvas else { return }
         canvas.commitTextEditor()
-        let styleChoice: AnnotationRedactionStyle
-        let toolChoice: AnnotationTool
-        switch redactionModeControl.selectedSegment {
-        case 1:
-            styleChoice = .blur
-            toolChoice = .mosaic
-        case 2:
-            styleChoice = .solid
-            toolChoice = .blur
-        default:
-            styleChoice = .mosaic
-            toolChoice = .mosaic
-        }
+        let toolChoice: AnnotationTool = styleChoice == .solid ? .blur : .mosaic
         preferredRedactionStyle = styleChoice
         preferredRedactionTool = toolChoice
         canvas.style.redactionStyle = styleChoice
@@ -302,6 +323,15 @@ final class AnnotationToolbar: AttachedToolbar {
             canvas.tool = toolChoice
         }
         syncSelection()
+    }
+
+    func openAutoRedact() {
+        syncSelection()
+        autoRedactController?.show(relativeTo: autoRedactButton)
+    }
+
+    @objc private func toggleAutoRedact() {
+        autoRedactController?.toggle(relativeTo: autoRedactButton)
     }
 
     @objc private func redactionShapeChanged() {

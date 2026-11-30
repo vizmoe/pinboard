@@ -52,6 +52,11 @@ final class AnnotationStore {
         transaction { apply(annotations + [annotation], actionName: "Add Annotation") }
     }
 
+    func addBatch(_ newAnnotations: [Annotation], actionName: String = "Auto Redact") {
+        guard !newAnnotations.isEmpty else { return }
+        transaction { apply(annotations + newAnnotations, actionName: actionName) }
+    }
+
     func update(_ annotation: Annotation, actionName: String = "Move Annotation") {
         guard let index = annotations.firstIndex(where: { $0.id == annotation.id }),
               annotations[index] != annotation else { return }

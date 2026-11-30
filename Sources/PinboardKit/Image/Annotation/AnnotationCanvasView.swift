@@ -37,9 +37,14 @@ final class AnnotationCanvasView: NSView {
                 selectedID = nil
                 commitTextEditor()
                 nonTextSession = .idle
+                redactionPreviewRects = []
             }
             needsDisplay = true
         }
+    }
+
+    var redactionPreviewRects: [CGRect] = [] {
+        didSet { needsDisplay = true }
     }
 
     private(set) var selectedID: UUID? {
@@ -147,6 +152,7 @@ final class AnnotationCanvasView: NSView {
         guard isActive else { return }
         drawSelectionOverlay()
         drawCropOverlay()
+        drawRedactionPreviewOverlay()
     }
 
     // MARK: - Mouse dispatch
@@ -316,6 +322,35 @@ final class AnnotationCanvasView: NSView {
 
     func selectAnnotation(id: UUID?) {
         selectedID = id
+        needsDisplay = true
+    }
+
+    func applyBatchRedaction(
+        rects: [CGRect],
+        redactionStyle: AnnotationRedactionStyle,
+        colorHex: String,
+        lineWidth: CGFloat
+    ) {
+        commitTextEditor()
+        redactionPreviewRects = []
+        let toolChoice: AnnotationTool = redactionStyle == .solid ? .blur : .mosaic
+        var batchStyle = style
+        batchStyle.colorHex = colorHex
+        batchStyle.lineWidth = lineWidth
+        batchStyle.redactionStyle = redactionStyle
+        batchStyle.redactionShape = .rectangle
+
+        let created: [Annotation] = rects.compactMap { rect in
+            guard rect.width > 3, rect.height > 3 else { return nil }
+            return Annotation(
+                tool: toolChoice,
+                points: [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY)],
+                style: batchStyle
+            )
+        }
+        guard !created.isEmpty else { return }
+        store.addBatch(created, actionName: "Auto Redact")
+        selectedID = created.count == 1 ? created[0].id : nil
         needsDisplay = true
     }
 
