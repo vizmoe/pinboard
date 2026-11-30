@@ -11,6 +11,7 @@ final class AnnotationToolbar: AttachedToolbar {
 
     private let properties = NSStackView()
     private let redactionModeControl = FirstMouseSegmentedControl()
+    private let redactionShapeControl = FirstMouseSegmentedControl()
     private let spotlightShapeControl = FirstMouseSegmentedControl()
     private let highlightModeControl = FirstMouseSegmentedControl()
     private let textStyleControl = FirstMouseSegmentedControl()
@@ -127,6 +128,10 @@ final class AnnotationToolbar: AttachedToolbar {
             ("aqi.medium", "Secure Blur", "Secure Blur"),
             (AnnotationTool.blur.symbol, "Solid Fill", "Solid Fill (B)")
         ], action: #selector(redactionModeChanged))
+        configureSegmented(redactionShapeControl, segments: [
+            ("rectangle", "Rectangle", "Rectangle Redact"),
+            ("scribble.variable", "Freehand", "Freehand Brush Redact")
+        ], action: #selector(redactionShapeChanged))
         configureSegmented(spotlightShapeControl, segments: [
             ("rectangle", "Rectangle", "Rectangle Spotlight"),
             ("oval", "Ellipse", "Ellipse Spotlight")
@@ -181,6 +186,7 @@ final class AnnotationToolbar: AttachedToolbar {
         properties.spacing = 6
         properties.setHuggingPriority(.required, for: .horizontal)
         properties.addArrangedSubview(redactionModeControl)
+        properties.addArrangedSubview(redactionShapeControl)
         properties.addArrangedSubview(spotlightShapeControl)
         properties.addArrangedSubview(highlightModeControl)
         properties.addArrangedSubview(colorSwatch)
@@ -227,6 +233,8 @@ final class AnnotationToolbar: AttachedToolbar {
 
         redactionModeControl.isHidden = state.isRedactionControlHidden
         if !state.isRedactionControlHidden { redactionModeControl.selectedSegment = state.redactionSegment }
+        redactionShapeControl.isHidden = state.isRedactionShapeControlHidden
+        if !state.isRedactionShapeControlHidden { redactionShapeControl.selectedSegment = state.redactionShapeSegment }
         spotlightShapeControl.isHidden = state.isSpotlightControlHidden
         if !state.isSpotlightControlHidden { spotlightShapeControl.selectedSegment = state.spotlightSegment }
         highlightModeControl.isHidden = state.isHighlightControlHidden
@@ -292,6 +300,21 @@ final class AnnotationToolbar: AttachedToolbar {
             canvas.store.update(selected, actionName: "Change Redaction Style")
         } else {
             canvas.tool = toolChoice
+        }
+        syncSelection()
+    }
+
+    @objc private func redactionShapeChanged() {
+        guard let canvas else { return }
+        canvas.commitTextEditor()
+        let shape: AnnotationRedactionShape = redactionShapeControl.selectedSegment == 1 ? .freehand : .rectangle
+        canvas.style.redactionShape = shape
+        if canvas.selectedAnnotation != nil {
+            canvas.selectAnnotation(id: nil)
+        }
+        if !canvas.tool.isRedaction {
+            canvas.style.redactionStyle = preferredRedactionStyle
+            canvas.tool = preferredRedactionTool
         }
         syncSelection()
     }

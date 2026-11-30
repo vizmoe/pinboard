@@ -9,6 +9,9 @@ struct AnnotationToolbarState: Equatable {
     let redactionStyle: AnnotationRedactionStyle
     let isRedactionControlHidden: Bool
     let redactionSegment: Int
+    let redactionShape: AnnotationRedactionShape
+    let isRedactionShapeControlHidden: Bool
+    let redactionShapeSegment: Int
     let isSpotlightControlHidden: Bool
     let spotlightSegment: Int
     let isHighlightControlHidden: Bool
@@ -53,6 +56,13 @@ struct AnnotationToolbarState: Equatable {
             case .solid: return 2
             }
         }()
+        let redactionShape: AnnotationRedactionShape = {
+            if let activeAnnotation, activeAnnotation.tool.isRedaction {
+                return activeAnnotation.effectiveRedactionShape
+            }
+            return defaultStyle.redactionShape ?? .rectangle
+        }()
+        let redactionShapeSegment = redactionShape == .freehand ? 1 : 0
 
         let spotlightShape = activeAnnotation?.effectiveSpotlightShape ?? defaultStyle.spotlightShape ?? .rectangle
         let highlightMode = activeAnnotation?.effectiveHighlightMode ?? defaultStyle.highlightMode ?? .rectangle
@@ -70,12 +80,16 @@ struct AnnotationToolbarState: Equatable {
             || (effectiveTool.isRedaction && redactionStyle != .solid)
         let isWidthSliderHidden = effectiveTool == .text
             || effectiveTool == .counter
-            || (effectiveTool.isRedaction && redactionStyle == .solid)
+            || (effectiveTool.isRedaction && redactionStyle == .solid && redactionShape == .rectangle)
             || (effectiveTool == .highlight && highlightMode == .rectangle)
 
         let widthSliderToolTip: String
         if effectiveTool.isRedaction {
-            widthSliderToolTip = redactionStyle == .blur ? "Blur Intensity" : "Mosaic Size"
+            if redactionShape == .freehand {
+                widthSliderToolTip = "Brush Size"
+            } else {
+                widthSliderToolTip = redactionStyle == .blur ? "Blur Intensity" : "Mosaic Size"
+            }
         } else if effectiveTool == .spotlight {
             widthSliderToolTip = "Spotlight Dimming"
         } else {
@@ -89,6 +103,9 @@ struct AnnotationToolbarState: Equatable {
             redactionStyle: redactionStyle,
             isRedactionControlHidden: !effectiveTool.isRedaction,
             redactionSegment: redactionSegment,
+            redactionShape: redactionShape,
+            isRedactionShapeControlHidden: !effectiveTool.isRedaction,
+            redactionShapeSegment: redactionShapeSegment,
             isSpotlightControlHidden: effectiveTool != .spotlight,
             spotlightSegment: spotlightShape == .ellipse ? 1 : 0,
             isHighlightControlHidden: effectiveTool != .highlight,

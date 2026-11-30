@@ -276,6 +276,42 @@ enum AnnotationRenderer {
         in context: NSGraphicsContext
     ) {
         let baseBlock = max(12, Int(min(imageSize.width, imageSize.height) / 32))
+        if annotation.effectiveRedactionShape == .freehand {
+            guard annotation.points.count >= 2 else { return }
+            let brushWidth = AnnotationGeometry.redactionBrushWidth(for: annotation.style.lineWidth)
+            let path = smoothCGPath(through: annotation.points)
+            let scale = max(10, min(48, baseBlock))
+            let filtered: CGImage?
+            switch annotation.effectiveRedactionStyle {
+            case .solid:
+                filtered = nil
+            case .mosaic:
+                filtered = effects?.mosaic(blockSize: scale)
+            case .blur:
+                filtered = effects?.secureBlur(radius: scale)
+            }
+            guard let filtered else {
+                color.withAlphaComponent(1).setStroke()
+                let strokePath = smoothPath(through: annotation.points)
+                strokePath.lineWidth = brushWidth
+                strokePath.lineCapStyle = .round
+                strokePath.lineJoinStyle = .round
+                strokePath.stroke()
+                return
+            }
+            let cg = context.cgContext
+            let stroked = path.copy(
+                strokingWithWidth: brushWidth,
+                lineCap: .round,
+                lineJoin: .round,
+                miterLimit: 4
+            )
+            cg.addPath(stroked)
+            cg.clip()
+            cg.draw(filtered, in: CGRect(origin: .zero, size: imageSize))
+            return
+        }
+
         let scale = max(10, min(64, Int((CGFloat(baseBlock) * max(annotation.style.lineWidth, 1) / 3).rounded())))
         let filtered: CGImage?
         switch annotation.effectiveRedactionStyle {
@@ -294,6 +330,24 @@ enum AnnotationRenderer {
         let clip = NSBezierPath(rect: rect)
         clip.addClip()
         context.cgContext.draw(filtered, in: CGRect(origin: .zero, size: imageSize))
+    }
+
+    static func smoothCGPath(through points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        guard points.count > 2 else {
+            points.dropFirst().forEach { path.addLine(to: $0) }
+            return path
+        }
+        for index in 1..<(points.count - 1) {
+            let current = points[index]
+            let next = points[index + 1]
+            let mid = CGPoint(x: (current.x + next.x) / 2, y: (current.y + next.y) / 2)
+            path.addQuadCurve(to: mid, control: current)
+        }
+        path.addLine(to: points[points.count - 1])
+        return path
     }
 
     static func arrowPath(from start: CGPoint, to end: CGPoint, width: CGFloat) -> NSBezierPath {

@@ -13,9 +13,24 @@ extension AnnotationCanvasView {
         path.setLineDash([4, 3], count: 2, phase: 0)
         NSColor.controlAccentColor.setStroke()
         path.stroke()
-        NSColor.controlAccentColor.setFill()
-        for point in AnnotationGeometry.selectionHandles(for: annotation).map({ viewPoint(from: $0) }) {
-            NSBezierPath(ovalIn: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)).fill()
+        let handles = visibleSelectionHandles(for: annotation)
+        let isEightHandleBox = AnnotationGeometry.selectionHandles(for: annotation).count == 8
+        for item in handles {
+            let radius: CGFloat = (isEightHandleBox && item.index >= 4) ? 3 : 4
+            let rect = CGRect(
+                x: item.point.x - radius,
+                y: item.point.y - radius,
+                width: radius * 2,
+                height: radius * 2
+            )
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            if isEightHandleBox && item.index >= 4 {
+                NSColor.white.withAlphaComponent(0.9).setStroke()
+                let ring = NSBezierPath(ovalIn: rect)
+                ring.lineWidth = 1
+                ring.stroke()
+            }
         }
     }
 
@@ -48,7 +63,9 @@ extension AnnotationCanvasView {
         var annotation = Annotation(tool: tool, points: [start], style: style)
         WindowInteraction.applyCursor(.crosshair)
 
-        let isFreehandPath = tool == .freehand || (tool == .highlight && style.highlightMode == .freehand)
+        let isFreehandPath = tool == .freehand
+            || (tool == .highlight && style.highlightMode == .freehand)
+            || (tool.isRedaction && style.redactionShape == .freehand)
         while let event = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             var current = imagePoint(from: convert(event.locationInWindow, from: nil))
             if event.modifierFlags.contains(.shift) { current = tool.constrainedEndpoint(from: start, to: current) }
@@ -94,21 +111,29 @@ extension AnnotationCanvasView {
         let handles = AnnotationGeometry.selectionHandles(for: annotation)
         let isLine = annotation.tool == .line || annotation.tool == .arrow
         let isCurveHandle = annotation.tool == .arrow && handle == 2
-        let fixed = isCurveHandle ? handles[0] : handles[isLine ? 1 - handle : (handle + 2) % 4]
+        let originalRect = annotation.rect
         var resized = annotation
         setNonTextSession(.draggingShape(draft: annotation, replacingID: annotation.id))
         while let event = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if event.type == .leftMouseUp { break }
             var point = imagePoint(from: convert(event.locationInWindow, from: nil))
-            if event.modifierFlags.contains(.shift), !isCurveHandle {
-                point = annotation.tool.constrainedEndpoint(from: fixed, to: point)
-            }
+            let constrain = event.modifierFlags.contains(.shift)
             if isCurveHandle {
                 resized.points = [annotation.points[0], annotation.points[1], point]
             } else if isLine {
+                let fixed = handles[1 - handle]
+                if constrain {
+                    point = annotation.tool.constrainedEndpoint(from: fixed, to: point)
+                }
                 resized.points[handle] = point
             } else {
-                resized.points = [fixed, point]
+                resized.points = AnnotationGeometry.resizedRectPoints(
+                    for: originalRect,
+                    handle: handle,
+                    to: point,
+                    tool: annotation.tool,
+                    constrain: constrain
+                )
             }
             setNonTextSession(.draggingShape(draft: resized, replacingID: annotation.id))
             needsDisplay = true
