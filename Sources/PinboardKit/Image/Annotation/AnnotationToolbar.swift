@@ -184,19 +184,27 @@ final class AnnotationToolbar: AttachedToolbar {
         widthSlider.widthAnchor.constraint(equalToConstant: 70).isActive = true
 
         autoRedactButton.title = "Auto"
-        autoRedactButton.bezelStyle = .rounded
-        autoRedactButton.controlSize = .small
+        autoRedactButton.bezelStyle = .regularSquare
+        autoRedactButton.isBordered = false
         autoRedactButton.font = .systemFont(ofSize: 11, weight: .medium)
         autoRedactButton.imagePosition = .imageLeading
         autoRedactButton.image = NSImage(
             systemSymbolName: "sparkles",
             accessibilityDescription: "Auto Redact"
         )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        autoRedactButton.contentTintColor = .controlAccentColor
+        autoRedactButton.wantsLayer = true
+        autoRedactButton.layer?.cornerRadius = 5
+        autoRedactButton.layer?.cornerCurve = .continuous
+        autoRedactButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
         autoRedactButton.toolTip = "Auto Redact (QR, Barcodes, Names, Emails, Codes, Text)"
         autoRedactButton.target = self
         autoRedactButton.action = #selector(toggleAutoRedact)
         autoRedactButton.translatesAutoresizingMaskIntoConstraints = false
-        autoRedactButton.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            autoRedactButton.widthAnchor.constraint(equalToConstant: 56),
+            autoRedactButton.heightAnchor.constraint(equalToConstant: 20)
+        ])
         autoRedactButton.isHidden = true
 
         properties.orientation = .horizontal

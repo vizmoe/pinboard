@@ -297,6 +297,7 @@ final class PinWindowManagerTests: XCTestCase {
         let idleTitles = idleMenu.items.map { $0.isSeparatorItem ? "---" : ($0.view != nil ? "[Opacity]" : $0.title) }
         XCTAssertEqual(idleTitles, [
             "Annotate Image",
+            "Auto Redact…",
             "Restore Original Image",
             "---",
             "Copy",
