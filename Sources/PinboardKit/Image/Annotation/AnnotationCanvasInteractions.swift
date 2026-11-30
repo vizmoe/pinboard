@@ -57,6 +57,21 @@ extension AnnotationCanvasView {
         }
     }
 
+    func drawRedactionPreviewOverlay() {
+        guard !redactionPreviewRects.isEmpty else { return }
+        for rect in redactionPreviewRects {
+            let box = viewRect(from: rect)
+            guard box.width >= 2, box.height >= 2 else { continue }
+            let path = NSBezierPath(roundedRect: box, xRadius: 2, yRadius: 2)
+            NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+            path.fill()
+            path.lineWidth = 1.5
+            path.setLineDash([4, 3], count: 2, phase: 0)
+            NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+            path.stroke()
+        }
+    }
+
     func runDrawingLoop(from startView: NSPoint) {
         guard let window else { return }
         let start = imagePoint(from: startView)

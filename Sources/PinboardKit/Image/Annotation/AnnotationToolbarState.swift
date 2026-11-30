@@ -12,6 +12,7 @@ struct AnnotationToolbarState: Equatable {
     let redactionShape: AnnotationRedactionShape
     let isRedactionShapeControlHidden: Bool
     let redactionShapeSegment: Int
+    let isAutoRedactButtonHidden: Bool
     let isSpotlightControlHidden: Bool
     let spotlightSegment: Int
     let isHighlightControlHidden: Bool
@@ -106,6 +107,7 @@ struct AnnotationToolbarState: Equatable {
             redactionShape: redactionShape,
             isRedactionShapeControlHidden: !effectiveTool.isRedaction,
             redactionShapeSegment: redactionShapeSegment,
+            isAutoRedactButtonHidden: !effectiveTool.isRedaction,
             isSpotlightControlHidden: effectiveTool != .spotlight,
             spotlightSegment: spotlightShape == .ellipse ? 1 : 0,
             isHighlightControlHidden: effectiveTool != .highlight,

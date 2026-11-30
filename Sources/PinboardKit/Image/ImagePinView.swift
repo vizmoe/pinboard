@@ -12,6 +12,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
 
     private(set) var baseImage: NSImage
     private var baseCGImage: CGImage?
+    var detectionCGImage: CGImage? { baseCGImage }
     let annotationStore = AnnotationStore()
     private let effects: ImageEffects?
     private let canvas: AnnotationCanvasView
@@ -132,6 +133,15 @@ final class ImagePinView: NSView, PinContentDisplaying {
             window.makeFirstResponder(canvas)
         }
         pinController?.refreshChrome()
+    }
+
+    func beginAutoRedacting() {
+        if !isAnnotating { beginAnnotating() }
+        if !canvas.tool.isRedaction {
+            canvas.tool = .mosaic
+        }
+        annotationToolbar?.syncSelection()
+        annotationToolbar?.openAutoRedact()
     }
 
     func endEditing() {
@@ -280,6 +290,9 @@ final class ImagePinView: NSView, PinContentDisplaying {
             ) { [weak self] in
                 guard let self else { return }
                 self.isAnnotating ? self.endEditing() : self.beginAnnotating()
+            },
+            .pinAction("Auto Redact…", symbol: "sparkles") { [weak self] in
+                self?.beginAutoRedacting()
             },
             .pinAction(
                 "Restore Original Image",
