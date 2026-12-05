@@ -117,8 +117,9 @@ final class MenuBarFloatingPanel: NSObject {
     private weak var anchorView: NSView?
     private var anchorRect: NSRect = .zero
     private var localMouseMonitor: Any?
-    private var globalMouseMonitor: Any?
-    private var appResignObserver: NSObjectProtocol?
+    typealias ObserveDesktop = (@escaping (NSPoint) -> Void, @escaping () -> Void) -> () -> Void
+    private let observeDesktop: ObserveDesktop
+    private var stopObservingDesktop: (() -> Void)?
 
     var onDidShow: (() -> Void)?
     var onDidClose: (() -> Void)?
@@ -148,7 +149,8 @@ final class MenuBarFloatingPanel: NSObject {
 
     var isShown: Bool { window.isVisible }
 
-    override init() {
+    init(observeDesktop: @escaping ObserveDesktop = MenuBarFloatingPanel.observeSystemDesktop) {
+        self.observeDesktop = observeDesktop
         let initial = NSRect(x: 0, y: 0, width: PanelLayoutMetrics.panelWidth, height: PanelLayoutMetrics.contentTop)
         let panel = FloatingMenuBarWindow(
             contentRect: initial,
@@ -245,7 +247,7 @@ final class MenuBarFloatingPanel: NSObject {
         }
     }
 
-    func handleGlobalMouseDown(at screenPoint: NSPoint) {
+    private func handleGlobalMouseDown(at screenPoint: NSPoint) {
         guard (window as? MenuBarAttachedMenuHosting)?.isPresentingAttachedMenu != true else { return }
         if let anchorView, let anchorWindow = anchorView.window {
             let screenRect = anchorWindow.convertToScreen(anchorView.convert(anchorRect, to: nil))
@@ -276,19 +278,24 @@ final class MenuBarFloatingPanel: NSObject {
             return event
         }
 
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] event in
-            self?.handleGlobalMouseDown(at: event.locationInWindow)
-        }
-
-        appResignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: NSApp,
-            queue: .main
-        ) { [weak self] _ in
+        stopObservingDesktop = observeDesktop({ [weak self] point in
+            self?.handleGlobalMouseDown(at: point)
+        }, { [weak self] in
             guard (self?.window as? MenuBarAttachedMenuHosting)?.isPresentingAttachedMenu != true else { return }
             self?.close()
+        })
+    }
+
+    private static func observeSystemDesktop(mouseDown: @escaping (NSPoint) -> Void,
+                                             resignActive: @escaping () -> Void) -> () -> Void {
+        let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            mouseDown($0.locationInWindow)
+        }
+        let observer = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                              object: NSApp, queue: .main) { _ in resignActive() }
+        return {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -297,13 +304,7 @@ final class MenuBarFloatingPanel: NSObject {
             NSEvent.removeMonitor(localMouseMonitor)
             self.localMouseMonitor = nil
         }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-        if let appResignObserver {
-            NotificationCenter.default.removeObserver(appResignObserver)
-            self.appResignObserver = nil
-        }
+        stopObservingDesktop?()
+        stopObservingDesktop = nil
     }
 }
