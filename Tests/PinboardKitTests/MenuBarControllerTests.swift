@@ -10,7 +10,7 @@ final class MenuBarControllerTests: XCTestCase {
     override func setUp() {
         super.setUp()
         manager.closeAll()
-        controller = MenuBarController(manager: manager, onOpenSettings: {})
+        controller = MenuBarController(manager: manager, panel: MenuBarTestDesktop().makePanel(), onOpenSettings: {})
     }
 
     override func tearDown() {

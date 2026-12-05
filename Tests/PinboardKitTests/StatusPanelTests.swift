@@ -7,11 +7,19 @@ final class StatusPanelTests: XCTestCase {
     private var controller: MenuBarController!
     private var host: NSWindow!
     private var anchor: NSButton!
+    private var desktop: MenuBarTestDesktop!
+
+    private func makeController(pasteboard: NSPasteboard = .general,
+                                onOpenSettings: @escaping () -> Void = {}) -> MenuBarController {
+        desktop = MenuBarTestDesktop()
+        return MenuBarController(manager: manager, historyPasteboard: pasteboard,
+                                 panel: desktop.makePanel(), onOpenSettings: onOpenSettings)
+    }
 
     override func setUp() {
         super.setUp()
         manager.closeAll()
-        controller = MenuBarController(manager: manager, onOpenSettings: {})
+        controller = makeController()
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
         host = NSWindow(contentRect: NSRect(x: screen.midX - 50, y: screen.maxY - 120, width: 100, height: 40),
                         styleMask: [.borderless], backing: .buffered, defer: false)
@@ -45,6 +53,24 @@ final class StatusPanelTests: XCTestCase {
         (view as? NSButton).map { [$0] } ?? view.subviews.flatMap { buttons(in: $0) }
     }
 
+    func testPanelFixtureIsIndependentOfDesktopActivation() {
+        anchor.performClick(nil)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertTrue(controller.panel.isShown)
+        desktop.resignActive?()
+        XCTAssertFalse(controller.panel.isShown)
+        XCTAssertNil(desktop.mouseDown)
+        XCTAssertNil(desktop.resignActive)
+    }
+
+    func testSystemPanelObservesApplicationDeactivation() {
+        let panel = MenuBarFloatingPanel()
+        panel.show(relativeTo: anchor.bounds, of: anchor)
+        XCTAssertTrue(panel.isShown)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertFalse(panel.isShown)
+    }
+
     func testStatusItemOpensAPanelInsteadOfANestedMenu() throws {
         XCTAssertNil(controller.statusItem.menu)
         let statusButton = try XCTUnwrap(controller.statusItem.button)
@@ -62,7 +88,7 @@ final class StatusPanelTests: XCTestCase {
         let point = host.convertPoint(toScreen: anchor.convert(
             NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: nil))
 
-        controller.panel.handleGlobalMouseDown(at: point)
+        try XCTUnwrap(desktop.mouseDown)(point)
         XCTAssertTrue(controller.panel.isShown, "The status item's mouse-down must wait for its toggle action")
         anchor.performClick(nil)
         XCTAssertFalse(controller.panel.isShown, "The same click must close the panel without reopening it")
@@ -72,7 +98,7 @@ final class StatusPanelTests: XCTestCase {
         XCTAssertEqual(controller.activePage, .history)
     }
 
-    func testGlobalClicksOutsideStatusAnchorStillDismissPanel() {
+    func testGlobalClicksOutsideStatusAnchorStillDismissPanel() throws {
         let rect = host.convertToScreen(anchor.convert(anchor.bounds, to: nil))
         let points = [
             NSPoint(x: rect.minX - 1, y: rect.midY),
@@ -83,7 +109,7 @@ final class StatusPanelTests: XCTestCase {
         for point in points {
             anchor.performClick(nil)
             XCTAssertTrue(controller.panel.isShown)
-            controller.panel.handleGlobalMouseDown(at: point)
+            try XCTUnwrap(desktop.mouseDown)(point)
             XCTAssertFalse(controller.panel.isShown, "Outside click at \(point) must dismiss the panel")
         }
     }
@@ -209,7 +235,7 @@ final class StatusPanelTests: XCTestCase {
         controller.popover.close()
         manager.onChange = nil
         var settings = 0
-        controller = MenuBarController(manager: manager, onOpenSettings: { settings += 1 })
+        controller = makeController { settings += 1 }
         anchor.target = controller
         anchor.performClick(nil)
         let window = controller.pinsViewController.view.window
@@ -275,7 +301,7 @@ final class StatusPanelTests: XCTestCase {
         let store = HistoryStore(directory: directory)
         manager.historyStore = store
         let id = try store.upsert(content: .text(NSAttributedString(string: "Saved note")), textMode: .plainText)
-        controller = MenuBarController(manager: manager, historyPasteboard: pasteboard, onOpenSettings: {})
+        controller = makeController(pasteboard: pasteboard)
         anchor.target = controller
         anchor.performClick(nil)
         let window = controller.pinsViewController.view.window
@@ -313,7 +339,7 @@ final class StatusPanelTests: XCTestCase {
             NSApp.appearance = NSAppearance(named: appearance)
             let store = HistoryStore(directory: directory.appendingPathComponent(name))
             manager.historyStore = store
-            controller = MenuBarController(manager: manager, onOpenSettings: {})
+            controller = makeController()
             anchor.target = controller
             anchor.performClick(nil)
             try capture("empty-pins-\(name)")
@@ -500,7 +526,7 @@ final class StatusPanelTests: XCTestCase {
         }
         let store = HistoryStore(directory: directory)
         manager.historyStore = store
-        controller = MenuBarController(manager: manager, historyPasteboard: pasteboard, onOpenSettings: {})
+        controller = makeController(pasteboard: pasteboard)
         anchor.target = controller
 
         anchor.performClick(nil)

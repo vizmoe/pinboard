@@ -10,7 +10,7 @@ final class MenuBarController: NSObject {
     }
 
     let statusItem: NSStatusItem
-    let panel = MenuBarFloatingPanel()
+    let panel: MenuBarFloatingPanel
     var popover: MenuBarFloatingPanel { panel }
     let pinsViewController: PinsPanelViewController
     private(set) var historyViewController: HistoryPanelViewController?
@@ -23,7 +23,8 @@ final class MenuBarController: NSObject {
     private var historySizeObservation: NSKeyValueObservation?
 
     init(manager: PinWindowManager, historyPasteboard: NSPasteboard = .general,
-         onOpenSettings: @escaping () -> Void) {
+         panel: MenuBarFloatingPanel = MenuBarFloatingPanel(), onOpenSettings: @escaping () -> Void) {
+        self.panel = panel
         self.manager = manager
         self.historyPasteboard = historyPasteboard
         self.onOpenSettings = onOpenSettings
