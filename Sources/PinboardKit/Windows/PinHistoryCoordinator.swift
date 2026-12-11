@@ -16,16 +16,23 @@ final class PinHistoryCoordinator {
 
     var onHistoryError: ((Error) -> Void)?
     var writeDelay: TimeInterval = 2.0
+    var now: () -> Date = Date.init
+    var pruneInterval: TimeInterval = 3600
 
     private let pinsProvider: () -> [PinWindowController]
     private let preferences: Preferences
     private var pendingWrites: [UUID: DispatchWorkItem] = [:]
     private var persistedBaseImageIDs: Set<UUID> = []
     private var lastPrune: Date = .distantPast
+    private var retentionTimer: Timer?
 
     init(pins: @escaping () -> [PinWindowController], preferences: Preferences = .shared) {
         self.pinsProvider = pins
         self.preferences = preferences
+    }
+
+    deinit {
+        stopRetentionTimer()
     }
 
     var liveRecordIDs: Set<UUID> {
@@ -108,16 +115,50 @@ final class PinHistoryCoordinator {
         }
     }
 
+    func startRetentionTimer(interval: TimeInterval? = nil) {
+        stopRetentionTimer()
+        let cadence = max(0.01, interval ?? pruneInterval)
+        let timer = Timer(timeInterval: cadence, repeats: true) { [weak self] _ in
+            self?.pruneIfDue()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        retentionTimer = timer
+    }
+
+    func stopRetentionTimer() {
+        retentionTimer?.invalidate()
+        retentionTimer = nil
+    }
+
+    func handleSystemWake() {
+        pruneIfDue()
+    }
+
+    func didRemovePin(recordID: UUID?) {
+        guard let id = recordID,
+              let store = historyStore,
+              !liveRecordIDs.contains(id),
+              let record = store.record(id: id),
+              let cutoff = preferences.historyRetentionCutoff(relativeTo: now()),
+              record.updatedAt < cutoff else { return }
+        do {
+            try store.prune(olderThan: cutoff, excluding: liveRecordIDs)
+        } catch {
+            onHistoryError?(error)
+        }
+    }
+
     func pruneIfDue(force: Bool = false) {
         guard let store = historyStore else { return }
-        guard force || Date().timeIntervalSince(lastPrune) > 3600 else { return }
-        guard let cutoff = preferences.historyRetentionCutoff else {
-            lastPrune = Date()
+        let current = now()
+        guard force || current.timeIntervalSince(lastPrune) >= pruneInterval else { return }
+        guard let cutoff = preferences.historyRetentionCutoff(relativeTo: current) else {
+            lastPrune = current
             return
         }
         do {
             try store.prune(olderThan: cutoff, excluding: liveRecordIDs)
-            lastPrune = Date()
+            lastPrune = current
         } catch {
             onHistoryError?(error)
         }

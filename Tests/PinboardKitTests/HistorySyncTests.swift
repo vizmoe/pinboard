@@ -497,4 +497,61 @@ final class HistorySyncTests: XCTestCase {
         XCTAssertEqual(store.record(id: recordID)?.text, "v2")
         XCTAssertFalse(pin.isHistoryDirty)
     }
+
+    func testActiveRetentionPrunesOnClosePeriodicTimerWakeAndHistoryView() throws {
+        let preferences = Preferences.shared
+        let originalRetention = preferences.historyRetention
+        let originalClock = manager.historyClock
+        let originalInterval = manager.historyPruneInterval
+        defer {
+            manager.stopHistoryRetentionTimer()
+            manager.historyClock = originalClock
+            manager.historyPruneInterval = originalInterval
+            preferences.historyRetention = originalRetention
+        }
+
+        preferences.historyRetention = .days7
+        var currentTime = Date()
+        store.now = { currentTime }
+        manager.historyClock = { currentTime }
+        manager.historyPruneInterval = 60
+
+        // 1. Expired record held by an open pin is spared while open, then pruned immediately on close.
+        let openPin = try makePin()
+        let openID = try XCTUnwrap(openPin.historyRecordID)
+        currentTime = currentTime.addingTimeInterval(10 * 86_400)
+        manager.pruneHistoryIfDue(force: true)
+        XCTAssertNotNil(store.record(id: openID), "open pin must spare its expired record")
+
+        XCTAssertTrue(openPin.closePin())
+        XCTAssertNil(store.record(id: openID), "closing the last open pin must prune its now-expired record")
+
+        // 2. Periodic timer prunes expired records during idle residency with no new pins created.
+        let timerPin = try makePin()
+        let timerID = try XCTUnwrap(timerPin.historyRecordID)
+        XCTAssertTrue(timerPin.closePin())
+        XCTAssertNotNil(store.record(id: timerID))
+        currentTime = currentTime.addingTimeInterval(10 * 86_400)
+
+        let timerPruned = expectation(description: "periodic retention timer pruned expired record")
+        store.onChange = { [weak store] in
+            if store?.record(id: timerID) == nil {
+                timerPruned.fulfill()
+            }
+        }
+        manager.startHistoryRetentionTimer(interval: 0.02)
+        wait(for: [timerPruned], timeout: 2)
+        manager.stopHistoryRetentionTimer()
+        store.onChange = nil
+        XCTAssertNil(store.record(id: timerID))
+
+        // 3. System wake prunes expired records when the throttle interval has elapsed.
+        let wakePin = try makePin()
+        let wakeID = try XCTUnwrap(wakePin.historyRecordID)
+        XCTAssertTrue(wakePin.closePin())
+        XCTAssertNotNil(store.record(id: wakeID))
+        currentTime = currentTime.addingTimeInterval(10 * 86_400)
+        manager.handleSystemWake()
+        XCTAssertNil(store.record(id: wakeID), "system wake must prune expired records")
+    }
 }

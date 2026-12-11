@@ -7,6 +7,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminateSaveFailure: (([(controller: PinWindowController, error: Error)]) -> PinWindowManager.SaveFailureResolution)?
 
     private var lastRetention: (mode: Preferences.HistoryRetention, days: Double)
+    private var wakeObserver: NSObjectProtocol?
 
     public override convenience init() {
         self.init(manager: .shared)
@@ -19,6 +20,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             days: Preferences.shared.historyCustomDays
         )
         super.init()
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -37,6 +44,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             days: Preferences.shared.historyCustomDays
         )
         manager.pruneHistoryIfDue(force: true)
+        manager.startHistoryRetentionTimer()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.manager.handleSystemWake()
+        }
         HotKeyManager.shared.applyFromPreferences()
         NotificationCenter.default.addObserver(
             self, selector: #selector(preferencesChanged),
@@ -68,6 +83,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         _ = manager.flushAllHistorySyncs()
+        manager.stopHistoryRetentionTimer()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         manager.stopBackgroundGestureMonitoring()
         HotKeyManager.shared.unregister()
     }

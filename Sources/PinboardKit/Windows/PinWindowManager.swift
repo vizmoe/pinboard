@@ -53,6 +53,14 @@ final class PinWindowManager {
         get { historyCoordinator.writeDelay }
         set { historyCoordinator.writeDelay = newValue }
     }
+    var historyClock: () -> Date {
+        get { historyCoordinator.now }
+        set { historyCoordinator.now = newValue }
+    }
+    var historyPruneInterval: TimeInterval {
+        get { historyCoordinator.pruneInterval }
+        set { historyCoordinator.pruneInterval = newValue }
+    }
     var liveHistoryRecordIDs: Set<UUID> { historyCoordinator.liveRecordIDs }
 
     var externalOcclusionTester: (NSWindow, CGPoint) -> Bool {
@@ -167,8 +175,10 @@ final class PinWindowManager {
     }
 
     func finishRemoving(_ controller: PinWindowController) {
+        let closedRecordID = controller.historyRecordID
         pins.removeAll { $0 === controller }
         controller.manager = nil
+        historyCoordinator.didRemovePin(recordID: closedRecordID)
         notifyChange()
     }
 
@@ -262,6 +272,18 @@ final class PinWindowManager {
 
     func pruneHistoryIfDue(force: Bool = false) {
         historyCoordinator.pruneIfDue(force: force)
+    }
+
+    func startHistoryRetentionTimer(interval: TimeInterval? = nil) {
+        historyCoordinator.startRetentionTimer(interval: interval)
+    }
+
+    func stopHistoryRetentionTimer() {
+        historyCoordinator.stopRetentionTimer()
+    }
+
+    func handleSystemWake() {
+        historyCoordinator.handleSystemWake()
     }
 
     // MARK: - Trackpad gesture routing forwarding
