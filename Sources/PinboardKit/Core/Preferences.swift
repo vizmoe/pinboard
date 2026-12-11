@@ -94,6 +94,10 @@ final class Preferences: ObservableObject {
 
     /// The cutoff date for pruning, or nil when history is kept forever.
     var historyRetentionCutoff: Date? {
+        historyRetentionCutoff(relativeTo: Date())
+    }
+
+    func historyRetentionCutoff(relativeTo referenceDate: Date) -> Date? {
         let days: Double
         switch historyRetention {
         case .days7: days = 7
@@ -102,7 +106,7 @@ final class Preferences: ObservableObject {
         case .forever: return nil
         case .custom: days = max(historyCustomDays, 1)
         }
-        return Date().addingTimeInterval(-days * 86_400)
+        return referenceDate.addingTimeInterval(-days * 86_400)
     }
 
     var annotationColor: NSColor {

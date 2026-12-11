@@ -43,17 +43,19 @@ struct HistoryRecord: Codable, Identifiable, Equatable {
 final class HistoryStore {
     static let shared = HistoryStore()
 
-    private enum PreparedPayload {
-        case text(PinPayloadCodec.EncodedText, deferredImages: [DeferredImages.PersistedMetadata])
-        case image(image: NSImage, annotationData: Data?, reuseExistingBaseImage: Bool)
+    struct CorruptRecord: Equatable {
+        let id: UUID
+        let reason: String
     }
 
     let directory: URL
     private(set) var records: [HistoryRecord] = []
+    private(set) var corruptRecords: [CorruptRecord] = []
     private var recordRevisions: [UUID: UInt64] = [:]
     private var nextRevision: UInt64 = 1
     var onChange: (() -> Void)?
     var onReadError: ((Error) -> Void)?
+    var now: () -> Date = Date.init
     /// Injectable PNG encoder seam (defaults to `PinPayloadCodec.encodeImage`).
     var encodeImage: (NSImage) -> Data? = PinPayloadCodec.encodeImage
     /// Test hook invoked on `ioQueue` before committing an async staged record.
@@ -83,23 +85,34 @@ final class HistoryStore {
         let fileManager = FileManager.default
         guard let ids = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
             records = []
+            corruptRecords = []
             recordRevisions = [:]
             return
         }
+        var loadedCorrupt: [CorruptRecord] = []
         records = ids.compactMap { name in
             if name.hasPrefix(".staging-") {
                 try? fileManager.removeItem(at: directory.appendingPathComponent(name))
                 return nil
             }
             guard let id = UUID(uuidString: name) else { return nil }
-            let file = directory.appendingPathComponent(name).appendingPathComponent("record.json")
-            guard let data = try? Data(contentsOf: file),
-                  let record = try? decoder.decode(HistoryRecord.self, from: data),
-                  record.id == id else {
+            let recordDir = directory.appendingPathComponent(name)
+            guard HistoryStoreIO.isOwnedRecordDirectory(recordDir) else { return nil }
+            let file = recordDir.appendingPathComponent("record.json")
+            do {
+                let data = try Data(contentsOf: file)
+                let record = try decoder.decode(HistoryRecord.self, from: data)
+                guard record.id == id else {
+                    loadedCorrupt.append(CorruptRecord(id: id, reason: "Mismatched record UUID"))
+                    return nil
+                }
+                return record
+            } catch {
+                loadedCorrupt.append(CorruptRecord(id: id, reason: error.localizedDescription))
                 return nil // a corrupt record loses only itself
             }
-            return record
         }.sorted { $0.updatedAt > $1.updatedAt }
+        corruptRecords = loadedCorrupt
         recordRevisions = [:]
         for record in records {
             recordRevisions[record.id] = bumpRevision()
@@ -135,7 +148,7 @@ final class HistoryStore {
             do {
                 let data = try Data(contentsOf: dir.appendingPathComponent("image.png"))
                 guard let image = PinPayloadCodec.decodeImage(data) else {
-                    throw SaveError.corruptPayload(.image)
+                    throw HistoryStoreIO.StoreError.corruptPayload(.image)
                 }
                 let annotations = record.hasAnnotations
                     ? try Data(contentsOf: dir.appendingPathComponent("annotations.json")) : nil
@@ -163,10 +176,6 @@ final class HistoryStore {
     /// updates; `updatedAt` moves to now, which is what retention counts from. A
     /// failed save throws without publishing changes or destroying the previous
     /// payload.
-    ///
-    /// `textMode` describes text payloads. Omitting it keeps the record's
-    /// existing mode, so a caller that does not care about modes never
-    /// downgrades a Markdown record.
     @discardableResult
     func upsert(
         id: UUID = UUID(),
@@ -186,7 +195,7 @@ final class HistoryStore {
         let imageEncoder = encodeImage
         let baseDirectory = directory
         try ioQueue.sync {
-            _ = try Self.commitPreparedWrite(
+            _ = try HistoryStoreIO.commitPreparedWrite(
                 record: record,
                 payload: payload,
                 in: baseDirectory,
@@ -208,7 +217,7 @@ final class HistoryStore {
         reuseExistingBaseImage: Bool = false,
         completion: @escaping (Result<UUID, Error>, Bool) -> Void
     ) {
-        let prepared: (HistoryRecord, PreparedPayload)
+        let prepared: (HistoryRecord, HistoryStoreIO.PreparedPayload)
         do {
             prepared = try prepareWrite(
                 id: id,
@@ -229,7 +238,7 @@ final class HistoryStore {
         ioQueue.async { [weak self] in
             guard let self else { return }
             let outcome: Result<Bool, Error> = Result {
-                try Self.commitPreparedWrite(
+                try HistoryStoreIO.commitPreparedWrite(
                     record: record,
                     payload: payload,
                     in: baseDirectory,
@@ -280,12 +289,13 @@ final class HistoryStore {
         annotationData: Data?,
         textMode: TextContentMode?,
         reuseExistingBaseImage: Bool
-    ) throws -> (HistoryRecord, PreparedPayload) {
+    ) throws -> (HistoryRecord, HistoryStoreIO.PreparedPayload) {
+        let timestamp = now()
         var record = record(id: id) ?? HistoryRecord(
-            id: id, kind: content.kind, createdAt: Date(), updatedAt: Date(),
+            id: id, kind: content.kind, createdAt: timestamp, updatedAt: timestamp,
             text: nil, imagePixelSize: nil, hasAnnotations: false
         )
-        record.updatedAt = Date()
+        record.updatedAt = timestamp
         record.kind = content.kind
 
         switch content {
@@ -295,7 +305,7 @@ final class HistoryStore {
             record.imagePixelSize = nil
             record.hasAnnotations = false
             guard let encoded = PinPayloadCodec.encodeText(attributed) else {
-                throw SaveError.encodingFailed(.text)
+                throw HistoryStoreIO.StoreError.encodingFailed(.text)
             }
             let deferred = DeferredImages.extractPersistedMetadata(from: attributed)
             return (record, .text(encoded, deferredImages: deferred))
@@ -312,73 +322,13 @@ final class HistoryStore {
         }
     }
 
-    @discardableResult
-    private static func commitPreparedWrite(
-        record: HistoryRecord,
-        payload: PreparedPayload,
-        in directory: URL,
-        encodeImage: (NSImage) -> Data?,
-        beforeCommit: (() -> Void)? = nil,
-        shouldCommit: () -> Bool
-    ) throws -> Bool {
-        guard shouldCommit() else { return false }
-        let fileManager = FileManager.default
-        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: staged, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staged) }
-
-        let destination = directory.appendingPathComponent(record.id.uuidString, isDirectory: true)
-        switch payload {
-        case .text(let encoded, let deferredImages):
-            switch encoded {
-            case .rtfd(let data): try data.write(to: staged.appendingPathComponent("content.rtfd"))
-            case .rtf(let data): try data.write(to: staged.appendingPathComponent("content.rtf"))
-            }
-            if !deferredImages.isEmpty {
-                let deferredData = try JSONEncoder().encode(deferredImages)
-                try deferredData.write(to: staged.appendingPathComponent("deferred-images.json"))
-            }
-        case .image(let image, let annotationData, let reuseExistingBaseImage):
-            let stagedImage = staged.appendingPathComponent("image.png")
-            let existingImage = destination.appendingPathComponent("image.png")
-            if reuseExistingBaseImage, fileManager.fileExists(atPath: existingImage.path) {
-                do {
-                    try fileManager.linkItem(at: existingImage, to: stagedImage)
-                } catch {
-                    try fileManager.copyItem(at: existingImage, to: stagedImage)
-                }
-            } else {
-                guard let png = encodeImage(image) else { throw SaveError.encodingFailed(.image) }
-                try png.write(to: stagedImage)
-            }
-            if let annotationData {
-                try annotationData.write(to: staged.appendingPathComponent("annotations.json"))
-            }
-        }
-
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(record).write(to: staged.appendingPathComponent("record.json"))
-
-        beforeCommit?()
-        guard shouldCommit() else { return false }
-
-        // Commit the whole record on the same volume. Readers see either the
-        // previous record or the complete replacement, never mixed payloads.
-        if fileManager.fileExists(atPath: destination.path) {
-            _ = try fileManager.replaceItemAt(destination, withItemAt: staged)
-        } else {
-            try fileManager.moveItem(at: staged, to: destination)
-        }
-        return true
-    }
-
     private func publish(_ record: HistoryRecord, beforeNotify: (() -> Void)? = nil) {
         if let index = records.firstIndex(where: { $0.id == record.id }) {
             records[index] = record
         } else {
             records.append(record)
         }
+        corruptRecords.removeAll { $0.id == record.id }
         recordRevisions[record.id] = bumpRevision()
         records.sort { $0.updatedAt > $1.updatedAt }
         beforeNotify?()
@@ -400,59 +350,76 @@ final class HistoryStore {
         return current
     }
 
-    private enum SaveError: LocalizedError {
-        case encodingFailed(PinKind)
-        case corruptPayload(PinKind)
-
-        var errorDescription: String? {
-            switch self {
-            case .encodingFailed(.text): return "The rich text could not be saved."
-            case .encodingFailed(.image): return "The image could not be saved as PNG."
-            case .corruptPayload(.text): return "The saved text could not be read."
-            case .corruptPayload(.image): return "The saved image could not be read."
-            }
-        }
-    }
+    // MARK: - Deletion & maintenance
 
     func delete(id: UUID) throws {
         try removeRecords { $0.id == id }
     }
 
     func clear(excluding liveIDs: Set<UUID> = []) throws {
-        try removeRecords { !liveIDs.contains($0.id) }
+        try removeRecords(
+            where: { !liveIDs.contains($0.id) },
+            includeOrphanDirectoriesExcluding: liveIDs,
+            orphanCutoff: nil
+        )
     }
 
     /// Drops records untouched since `cutoff`. Records still attached to an
     /// open pin are always kept.
     func prune(olderThan cutoff: Date, excluding liveIDs: Set<UUID> = []) throws {
-        try removeRecords { $0.updatedAt < cutoff && !liveIDs.contains($0.id) }
+        try removeRecords(
+            where: { $0.updatedAt < cutoff && !liveIDs.contains($0.id) },
+            includeOrphanDirectoriesExcluding: liveIDs,
+            orphanCutoff: cutoff
+        )
     }
 
     /// Publish only successful removals. A batch may partially succeed; failed
     /// records stay visible and the first error is reported after the batch.
-    private func removeRecords(where shouldRemove: (HistoryRecord) -> Bool) throws {
-        let targets = records.filter(shouldRemove).map(\.id)
-        for id in targets { _ = advanceWriteToken(for: id) }
-        var removed: Set<UUID> = []
+    private func removeRecords(
+        where shouldRemove: (HistoryRecord) -> Bool,
+        includeOrphanDirectoriesExcluding orphanLiveIDs: Set<UUID>? = nil,
+        orphanCutoff: Date? = nil
+    ) throws {
+        let validTargets = records.filter(shouldRemove).map(\.id)
+        let knownValidIDs = Set(records.map(\.id))
+        let trackedCorruptIDs = corruptRecords.map(\.id)
+        for id in validTargets { _ = advanceWriteToken(for: id) }
+
+        var removedValid: Set<UUID> = []
+        var removedOrphans: Set<UUID> = []
         var firstError: Error?
         let baseDirectory = directory
         ioQueue.sync {
             let fileManager = FileManager.default
-            for id in targets {
+            var orphanTargets: [UUID] = []
+            if let liveIDs = orphanLiveIDs {
+                orphanTargets = HistoryStoreIO.orphanRecordDirectoryIDs(
+                    in: baseDirectory,
+                    knownValidIDs: knownValidIDs,
+                    trackedCorruptIDs: trackedCorruptIDs,
+                    excluding: liveIDs,
+                    olderThan: orphanCutoff
+                )
+            }
+
+            let validSet = Set(validTargets)
+            for id in validTargets + orphanTargets {
                 let targetDir = baseDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
                 do {
                     try fileManager.removeItem(at: targetDir)
-                    removed.insert(id)
+                    if validSet.contains(id) { removedValid.insert(id) } else { removedOrphans.insert(id) }
                 } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                    removed.insert(id)
+                    if validSet.contains(id) { removedValid.insert(id) } else { removedOrphans.insert(id) }
                 } catch {
                     if firstError == nil { firstError = error }
                 }
             }
         }
-        if !removed.isEmpty {
-            records.removeAll { removed.contains($0.id) }
-            for id in removed { recordRevisions.removeValue(forKey: id) }
+        if !removedValid.isEmpty || !removedOrphans.isEmpty {
+            records.removeAll { removedValid.contains($0.id) }
+            corruptRecords.removeAll { removedValid.contains($0.id) || removedOrphans.contains($0.id) }
+            for id in removedValid { recordRevisions.removeValue(forKey: id) }
             onChange?()
         }
         if let firstError { throw firstError }

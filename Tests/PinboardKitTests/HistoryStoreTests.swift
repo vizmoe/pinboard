@@ -237,4 +237,57 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertNil(preferences.historyRetentionCutoff)
         preferences.historyRetention = .days30
     }
+
+    func testClearRemovesCorruptAndMismatchedRecordPayloadsWhileProtectingLiveAndNonRecordFiles() throws {
+        let good = try store.upsert(content: .text(makeText("good")))
+        let live = try store.upsert(content: .text(makeText("live")))
+        let corruptJSON = try store.upsert(content: .image(TestImage.make(width: 40, height: 20, color: .red)))
+        let mismatched = try store.upsert(content: .text(makeText("secret-mismatch")))
+
+        let corruptDir = directory.appendingPathComponent(corruptJSON.uuidString)
+        let mismatchDir = directory.appendingPathComponent(mismatched.uuidString)
+        try Data("not-json".utf8).write(to: corruptDir.appendingPathComponent("record.json"))
+        let wrongRecord = HistoryRecord(
+            id: UUID(), kind: .text, createdAt: Date(), updatedAt: Date(),
+            text: "wrong", imagePixelSize: nil, hasAnnotations: false
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(wrongRecord).write(to: mismatchDir.appendingPathComponent("record.json"))
+
+        let nonRecordFile = directory.appendingPathComponent("notes.txt")
+        try Data("keep".utf8).write(to: nonRecordFile)
+
+        let reloaded = HistoryStore(directory: directory)
+        XCTAssertEqual(Set(reloaded.records.map(\.id)), [good, live])
+        XCTAssertEqual(Set(reloaded.corruptRecords.map(\.id)), [corruptJSON, mismatched])
+
+        try reloaded.clear(excluding: [live])
+
+        XCTAssertEqual(reloaded.records.map(\.id), [live])
+        XCTAssertTrue(reloaded.corruptRecords.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptDir.path),
+                       "corrupt image payload must be removed from disk by Clear History")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mismatchDir.path),
+                       "UUID-mismatched payload must be removed from disk by Clear History")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(good.uuidString).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(live.uuidString).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonRecordFile.path),
+                      "non-record files in history directory must not be touched")
+    }
+
+    func testClearReportsErrorWhenCorruptDirectoryCannotBeDeleted() throws {
+        let corrupt = try store.upsert(content: .text(makeText("locked-corrupt")))
+        let corruptDir = directory.appendingPathComponent(corrupt.uuidString)
+        try Data("bad".utf8).write(to: corruptDir.appendingPathComponent("record.json"))
+        let reloaded = HistoryStore(directory: directory)
+        XCTAssertEqual(reloaded.corruptRecords.map(\.id), [corrupt])
+
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: corruptDir.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: corruptDir.path) }
+
+        XCTAssertThrowsError(try reloaded.clear())
+        XCTAssertEqual(reloaded.corruptRecords.map(\.id), [corrupt])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptDir.path))
+    }
 }
