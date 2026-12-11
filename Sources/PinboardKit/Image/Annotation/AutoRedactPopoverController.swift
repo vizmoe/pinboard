@@ -3,6 +3,13 @@ import AppKit
 /// Owns the `AutoRedactPopoverView` popover lifecycle, background Vision scan
 /// cancellation/caching, live canvas preview rects, and batch apply wiring.
 final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
+    typealias ScanStarter = (
+        CGImage,
+        CGSize?,
+        CGRect?,
+        @escaping (Result<SmartRedactionScanResult, Error>) -> Void
+    ) -> SmartRedactionScanHandle
+
     private weak var canvas: AnnotationCanvasView?
     private weak var pin: ImagePinView?
     private weak var toolbar: AnnotationToolbar?
@@ -11,7 +18,9 @@ final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
     private var contentView: AutoRedactPopoverView?
     private var selectedCategories: Set<SmartRedactionCategory> = SmartRedactionCategory.defaultSelected
     private var scanGeneration = 0
+    private var activeScanHandle: SmartRedactionScanHandle?
     private var cachedScan: (cropRect: CGRect?, result: SmartRedactionScanResult)?
+    var scanStarter: ScanStarter = SmartRedactionDetector.detectAsync
 
     var isShown: Bool { popover?.isShown ?? false }
 
@@ -20,6 +29,10 @@ final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
         self.pin = pin
         self.toolbar = toolbar
         super.init()
+    }
+
+    deinit {
+        activeScanHandle?.cancel()
     }
 
     func toggle(relativeTo anchor: NSView) {
@@ -74,6 +87,8 @@ final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
 
     func dismiss() {
         scanGeneration += 1
+        activeScanHandle?.cancel()
+        activeScanHandle = nil
         popover?.close()
         popover = nil
         contentView = nil
@@ -82,6 +97,8 @@ final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         scanGeneration += 1
+        activeScanHandle?.cancel()
+        activeScanHandle = nil
         popover = nil
         contentView = nil
         canvas?.redactionPreviewRects = []
@@ -95,12 +112,15 @@ final class AutoRedactPopoverController: NSObject, NSPopoverDelegate {
         let cropRect = pin.annotationStore.cropRect
         let imageSize = pin.baseImage.pixelSize
         scanGeneration += 1
+        activeScanHandle?.cancel()
+        activeScanHandle = nil
         let token = scanGeneration
         contentView?.showScanning(selectedCategories: selectedCategories)
         canvas?.redactionPreviewRects = []
 
-        SmartRedactionDetector.detectAsync(in: cgImage, imageSize: imageSize, cropRect: cropRect) { [weak self] outcome in
+        activeScanHandle = scanStarter(cgImage, imageSize, cropRect) { [weak self] outcome in
             guard let self, self.scanGeneration == token, self.isShown else { return }
+            self.activeScanHandle = nil
             switch outcome {
             case .success(let result):
                 self.cachedScan = (cropRect, result)
