@@ -278,7 +278,7 @@ final class SmartRedactionTests: XCTestCase {
         XCTAssertTrue(view.annotationStore.annotations.allSatisfy { $0.effectiveRedactionStyle == .solid })
 
         // Verify exported pixels inside the QR code center are now opaque black
-        let exported = view.renderedImage()
+        let exported = try view.renderedImage()
         let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(exported.pngData())))
         let qrCenter = try XCTUnwrap(rep.colorAt(x: 115, y: 520 - 115)?.usingColorSpace(.sRGB))
         XCTAssertLessThan(qrCenter.redComponent, 0.05)

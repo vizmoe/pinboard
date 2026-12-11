@@ -220,4 +220,106 @@ final class HistoryPanelTests: XCTestCase {
         XCTAssertNil(manager.repin(recordID: id))
         XCTAssertEqual(errors, 3)
     }
+
+    func testHistoryListThumbnailMatchesRedactedCroppedOutputsAndRejectsCorruptAnnotations() throws {
+        // Left half red (to be cropped away), right half white (to be redacted solid black).
+        let base = NSImage(size: NSSize(width: 400, height: 200))
+        base.lockFocus()
+        NSColor.red.setFill()
+        NSRect(x: 0, y: 0, width: 200, height: 200).fill()
+        NSColor.white.setFill()
+        NSRect(x: 200, y: 0, width: 200, height: 200).fill()
+        base.unlockFocus()
+
+        let pin = manager.createPin(content: .image(base))
+        let pinView = try XCTUnwrap(pin.contentView as? ImagePinView)
+        var style = AnnotationStyle(colorHex: "#000000", lineWidth: 4, fontSize: 18)
+        style.redactionStyle = .solid
+        pinView.annotationStore.add(Annotation(
+            tool: .blur,
+            points: [CGPoint(x: 200, y: 0), CGPoint(x: 400, y: 200)],
+            style: style
+        ))
+        pinView.annotationStore.setCrop(CGRect(x: 200, y: 0, width: 200, height: 200))
+        let state = pinView.captureState()
+        let id = try store.upsert(content: state.content, annotationData: state.annotationData)
+        panel.reloadHistory()
+
+        // 1. Row thumbnail & cell view must reflect crop (1:1 aspect) and solid black redaction.
+        let thumb = try XCTUnwrap(model.rowThumbnail(for: id))
+        XCTAssertLessThanOrEqual(thumb.size.width, HistoryViewModel.rowThumbnailMaxSize.width + 0.5)
+        XCTAssertLessThanOrEqual(thumb.size.height, HistoryViewModel.rowThumbnailMaxSize.height + 0.5)
+        XCTAssertEqual(thumb.size.width / thumb.size.height, 1.0, accuracy: 0.05,
+                       "list thumbnail must apply crop aspect ratio")
+        let rowView = try XCTUnwrap(panel.tableView(panel.tableView, viewFor: nil, row: 0) as? HistoryRowView)
+        let rowImage = try XCTUnwrap(rowView.previewView.image)
+
+        // 2. Compare pixel centers across row thumbnail, detail preview, menu preview, copy, and export.
+        let menuPreview = try XCTUnwrap(pinView.menuPreview(fitting: CGSize(width: 120, height: 120)))
+        let exported = try pinView.renderedImage()
+        try select(id)
+        let detailImage = try XCTUnwrap(panel.detailImageView.image)
+        try click("Copy")
+        let copied = try XCTUnwrap(NSImage(pasteboard: pasteboard))
+
+        for (label, image) in [
+            ("rowThumbnail", thumb),
+            ("rowView", rowImage),
+            ("detailView", detailImage),
+            ("menuPreview", menuPreview),
+            ("historyCopy", copied),
+            ("pinExport", exported)
+        ] {
+            let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.pngData())), label)
+            let center = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB), label)
+            XCTAssertLessThan(center.redComponent, 0.08, "\(label) leaked unredacted pixel: \(center)")
+            XCTAssertLessThan(center.greenComponent, 0.08, "\(label) leaked unredacted pixel: \(center)")
+            XCTAssertLessThan(center.blueComponent, 0.08, "\(label) leaked unredacted pixel: \(center)")
+        }
+
+        // 3. Updating a second record must not clear the cached thumbnail for the first record,
+        //    while updating the first record invalidates its thumbnail.
+        let otherID = try store.upsert(content: .image(TestImage.make(width: 80, height: 80, color: .green)))
+        let cachedFirst = try XCTUnwrap(model.rowThumbnail(for: id))
+        XCTAssertTrue(cachedFirst === thumb, "unrelated store changes must not evict unchanged record thumbnails")
+
+        let unredacted = try store.upsert(id: id, content: .image(TestImage.make(width: 200, height: 200, color: .blue)), annotationData: nil)
+        XCTAssertEqual(unredacted, id)
+        let refreshedFirst = try XCTUnwrap(model.rowThumbnail(for: id))
+        XCTAssertFalse(refreshedFirst === thumb, "updating a record must invalidate its cached thumbnail")
+        let refreshedRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(refreshedFirst.pngData())))
+        let bluePixel = try XCTUnwrap(refreshedRep.colorAt(x: refreshedRep.pixelsWide / 2, y: refreshedRep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(bluePixel.blueComponent, 0.7)
+        XCTAssertNotNil(model.rowThumbnail(for: otherID))
+
+        // 4. Corrupt annotations must produce nil thumbnail (error placeholder), never raw image.png.
+        let corruptID = try store.upsert(
+            content: .image(TestImage.make(width: 40, height: 40, color: .red)),
+            annotationData: Data("corrupt-json".utf8)
+        )
+        XCTAssertNil(model.rowThumbnail(for: corruptID))
+        panel.reloadHistory()
+        let corruptRowIndex = try XCTUnwrap(panel.records.firstIndex { $0.id == corruptID })
+        let corruptCell = try XCTUnwrap(panel.tableView(panel.tableView, viewFor: nil, row: corruptRowIndex) as? HistoryRowView)
+        XCTAssertTrue(corruptCell.previewView.isHidden, "corrupt record row must show fallback placeholder, not raw image")
+        XCTAssertNil(corruptCell.previewView.image)
+
+        // 5. Compositing failure during history copy/thumbnail must not leak raw pixels or clear pasteboard.
+        pasteboard.setString("keep-history-clipboard", forType: .string)
+        let originalBackend = ImageCompositor.backend
+        ImageCompositor.backend = ImageCompositor.RenderBackend(
+            makeBitmap: { _, _ in nil },
+            makeContext: { _ in nil },
+            makePreview: { _, _ in nil }
+        )
+        defer { ImageCompositor.backend = originalBackend }
+
+        let redactedID = try store.upsert(content: state.content, annotationData: state.annotationData)
+        XCTAssertNil(model.rowThumbnail(for: redactedID))
+        var copyErrors = 0
+        manager.onHistoryError = { _ in copyErrors += 1 }
+        model.copy(redactedID)
+        XCTAssertEqual(copyErrors, 1)
+        XCTAssertEqual(pasteboard.string(forType: .string), "keep-history-clipboard")
+    }
 }

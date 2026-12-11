@@ -370,7 +370,12 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
                 .joined(separator: " ")
             : ""
         let description = "\(record.preview), \(Self.kindLabel(record)), \(record.updatedAt.formatted(date: .abbreviated, time: .shortened))"
-        let image = record.kind == .image ? model?.rowThumbnail(for: record.id) : nil
+        var image: NSImage?
+        if record.kind == .image {
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                image = model?.rowThumbnail(for: record.id)
+            }
+        }
         let symbol = record.kind == .image ? "exclamationmark.triangle" : Self.textModeSymbol(record)
         cell.onHoverEntered = { [weak self] entered in self?.clearHoverExcept(entered) }
         cell.configure(

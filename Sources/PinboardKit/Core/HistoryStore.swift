@@ -45,6 +45,8 @@ final class HistoryStore {
 
     let directory: URL
     private(set) var records: [HistoryRecord] = []
+    private var recordRevisions: [UUID: UInt64] = [:]
+    private var nextRevision: UInt64 = 1
     var onChange: (() -> Void)?
     var onReadError: ((Error) -> Void)?
 
@@ -89,14 +91,22 @@ final class HistoryStore {
             }
             return record
         }.sorted { $0.updatedAt > $1.updatedAt }
+        recordRevisions = [:]
+        for record in records {
+            recordRevisions[record.id] = bumpRevision()
+        }
     }
 
     func record(id: UUID) -> HistoryRecord? {
         records.first { $0.id == id }
     }
 
+    func revision(for id: UUID) -> UInt64? {
+        recordRevisions[id]
+    }
+
     /// Rebuilds the pin payload: content plus editable annotation data.
-    func entry(id: UUID) -> PinContentState? {
+    func entry(id: UUID, reportError: Bool = true) -> PinContentState? {
         guard let record = record(id: id) else { return nil }
         let dir = recordDirectory(id)
         switch record.kind {
@@ -119,17 +129,10 @@ final class HistoryStore {
                 return PinContentState(content: .image(image), annotationData: annotations)
             } catch {
                 NSLog("Pinboard history payload could not be read: %@", error.localizedDescription)
-                onReadError?(error)
+                if reportError { onReadError?(error) }
                 return nil
             }
         }
-    }
-
-    /// Thumbnail source for the list. For images the original is returned at
-    /// whatever scale AppKit wants; annotations are not baked in.
-    func image(id: UUID) -> NSImage? {
-        guard let data = try? Data(contentsOf: recordDirectory(id).appendingPathComponent("image.png")) else { return nil }
-        return NSImage(data: data)
     }
 
     func filtered(query: String) -> [HistoryRecord] {
@@ -202,6 +205,7 @@ final class HistoryStore {
         } else {
             records.append(record)
         }
+        recordRevisions[id] = bumpRevision()
         records.sort { $0.updatedAt > $1.updatedAt }
         onChange?()
         return id
@@ -252,9 +256,16 @@ final class HistoryStore {
         }
         if !removed.isEmpty {
             records.removeAll { removed.contains($0.id) }
+            for id in removed { recordRevisions.removeValue(forKey: id) }
             onChange?()
         }
         if let firstError { throw firstError }
+    }
+
+    private func bumpRevision() -> UInt64 {
+        let value = nextRevision
+        nextRevision &+= 1
+        return value
     }
 
     private func recordDirectory(_ id: UUID) -> URL {

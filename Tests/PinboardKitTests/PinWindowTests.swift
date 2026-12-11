@@ -160,7 +160,7 @@ final class PinWindowManagerTests: XCTestCase {
         XCTAssertEqual(view.naturalPointSize.width, pixels.width / scale, accuracy: 1)
 
         pin.setFrame(NSRect(x: 100, y: 100, width: 320, height: 90))
-        let exported = view.renderedImage()
+        let exported = try view.renderedImage()
         XCTAssertEqual(exported.pixelSize.width, pixels.width, accuracy: 1, "export keeps original pixels")
         XCTAssertEqual(exported.pixelSize.height, pixels.height, accuracy: 1)
     }

@@ -4,11 +4,14 @@ import AppKit
 /// Renders annotated images headlessly via `ImageCompositor` without creating
 /// `ImagePinView` instances.
 final class HistoryViewModel {
+    static let rowThumbnailMaxSize = CGSize(width: 280, height: 176)
+
     let store: HistoryStore
     let manager: PinWindowManager
 
     private let pasteboard: NSPasteboard
-    private let thumbnailCache = NSCache<NSUUID, NSImage>()
+    private let thumbnailCache = NSCache<NSString, NSImage>()
+    private var cachedThumbnailKeys: [UUID: (revision: UInt64, keys: Set<NSString>)] = [:]
     var onChange: (() -> Void)?
     var records: [HistoryRecord] { store.records }
     var searchText = ""
@@ -25,9 +28,10 @@ final class HistoryViewModel {
         self.manager = manager
         self.pasteboard = pasteboard
         thumbnailCache.countLimit = 80
+        thumbnailCache.totalCostLimit = 16 * 1024 * 1024
         store.onChange = { [weak self] in
             guard let self else { return }
-            self.thumbnailCache.removeAllObjects()
+            self.reconcileThumbnailCache()
             if let selection = self.selection, self.store.record(id: selection) == nil { self.selection = nil }
             self.onChange?()
         }
@@ -38,11 +42,25 @@ final class HistoryViewModel {
     }
 
     func rowThumbnail(for id: HistoryRecord.ID) -> NSImage? {
-        let key = id as NSUUID
+        guard let revision = store.revision(for: id) else { return nil }
+        let appearance = NSAppearance.currentDrawing().name.rawValue
+        let key = "\(id.uuidString):\(revision):\(appearance)" as NSString
         if let cached = thumbnailCache.object(forKey: key) { return cached }
-        guard let image = store.image(id: id) else { return nil }
-        thumbnailCache.setObject(image, forKey: key)
-        return image
+        guard let entry = store.entry(id: id, reportError: false) else { return nil }
+        guard let thumbnail = try? renderedImage(from: entry, fitting: Self.rowThumbnailMaxSize) else {
+            return nil
+        }
+        let pixelSize = thumbnail.pixelSize
+        let cost = max(1, Int(pixelSize.width * pixelSize.height * 4))
+        thumbnailCache.setObject(thumbnail, forKey: key, cost: cost)
+        if var existing = cachedThumbnailKeys[id], existing.revision == revision {
+            existing.keys.insert(key)
+            cachedThumbnailKeys[id] = existing
+        } else {
+            evictCachedThumbnails(for: id)
+            cachedThumbnailKeys[id] = (revision: revision, keys: [key])
+        }
+        return thumbnail
     }
 
     func pinAgain(_ id: HistoryRecord.ID) {
@@ -75,15 +93,14 @@ final class HistoryViewModel {
 
     func renderedImage(from state: PinContentState, fitting maxSize: CGSize? = nil) throws -> NSImage? {
         guard case .image(let image) = state.content else { return nil }
-        if maxSize == nil, state.annotationData == nil { return image }
         let payload = try state.annotationData.map(AnnotationStore.decode)
-        return ImageCompositor.renderImage(image, payload: payload, fitting: maxSize)
+        return try ImageCompositor.renderImage(image, payload: payload, fitting: maxSize)
     }
 
     func delete(_ id: HistoryRecord.ID) {
         do {
             try store.delete(id: id)
-            thumbnailCache.removeObject(forKey: id as NSUUID)
+            evictCachedThumbnails(for: id)
             manager.detachHistoryRecord(id)
             if selection == id { selection = nil }
         } catch {
@@ -94,7 +111,7 @@ final class HistoryViewModel {
     func clearAll() {
         do {
             try store.clear(excluding: manager.liveHistoryRecordIDs)
-            thumbnailCache.removeAllObjects()
+            reconcileThumbnailCache()
         } catch {
             manager.onHistoryError?(error)
         }
@@ -103,5 +120,20 @@ final class HistoryViewModel {
 
     func detail(for record: HistoryRecord) -> PinContentState? {
         store.entry(id: record.id)
+    }
+
+    private func reconcileThumbnailCache() {
+        for (id, entry) in cachedThumbnailKeys {
+            if store.revision(for: id) != entry.revision {
+                evictCachedThumbnails(for: id)
+            }
+        }
+    }
+
+    private func evictCachedThumbnails(for id: UUID) {
+        guard let removed = cachedThumbnailKeys.removeValue(forKey: id) else { return }
+        for key in removed.keys {
+            thumbnailCache.removeObject(forKey: key)
+        }
     }
 }
