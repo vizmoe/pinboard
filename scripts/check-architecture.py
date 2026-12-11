@@ -51,17 +51,21 @@ HISTORY_FORBIDDEN_SYMBOLS = frozenset({
 MAX_FILE_LOC = 500
 ALLOWED_PUBLIC_TYPES = frozenset({"AppDelegate"})
 
+ATTR_PREFIX = r"(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^()\n]*\))?\s+)*"
+
 TOP_LEVEL_DECL_RE = re.compile(
-    r"^(?:(?:public|internal|final|indirect|open)\s+)*"
+    rf"^{ATTR_PREFIX}"
+    r"(?:(?:public|internal|final|indirect|open|nonisolated)\s+)*"
     r"(?:class|struct|enum|protocol|actor|typealias)\s+"
     r"([A-Z][A-Za-z0-9_]*)",
     re.MULTILINE,
 )
 
 PUBLIC_TOP_LEVEL_RE = re.compile(
-    r"^(?:(?:final|indirect|open)\s+)*public\s+"
-    r"(?:(?:final|indirect|open)\s+)*"
-    r"(?:class|struct|enum|protocol|actor|typealias|func|var|let)\s+"
+    rf"^{ATTR_PREFIX}"
+    r"(?:(?:final|indirect|open|nonisolated)\s+)*public\s+"
+    r"(?:(?:final|indirect|open|nonisolated)\s+)*"
+    r"(?:class|struct|enum|protocol|actor|typealias|extension|func|var|let)\s+"
     r"([A-Za-z_][A-Za-z0-9_]*)",
     re.MULTILINE,
 )
@@ -76,66 +80,101 @@ TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 
 
 def strip_comments_and_strings(source: str) -> str:
-    """Removes Swift comments (including nested block comments) and string literal contents
-    while preserving newline counts so line numbers remain exact."""
+    """Removes Swift comments (including nested block comments) and plain string
+    literal text while preserving executable code inside Swift string
+    interpolations (`\\(...)` and raw `\\#(...)`) and exact newline counts."""
     out: list[str] = []
-    i = 0
     n = len(source)
-    while i < n:
-        ch = source[i]
-        # Line comment
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            i += 2
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        # Block comment (supports nesting)
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
+
+    def consume_string(start: int, hash_count: int, multiline: bool) -> int:
+        out.append(" ")
+        i = start
+        close_delim = ('"""' if multiline else '"') + ("#" * hash_count)
+        escape_prefix = "\\" + ("#" * hash_count)
+        interp_prefix = escape_prefix + "("
+
+        while i < n:
+            if source.startswith(close_delim, i):
+                out.append(" ")
+                return i + len(close_delim)
+            if not multiline and source[i] == "\n":
+                return i
+            if source.startswith(interp_prefix, i):
+                out.append(" (")
+                i = scan_code(i + len(interp_prefix), stop_on_closing_paren=True)
+                out.append(") ")
+                continue
+            if source.startswith(escape_prefix, i):
+                i += len(escape_prefix)
+                if i < n:
                     if source[i] == "\n":
                         out.append("\n")
                     i += 1
-            out.append(" ")
-            continue
-        # Multiline string literal """..."""
-        if source.startswith('"""', i):
-            out.append('""')
-            i += 3
-            while i < n and not source.startswith('"""', i):
-                if source[i] == "\\" and i + 1 < n:
-                    if source[i + 1] == "\n":
-                        out.append("\n")
-                    i += 2
-                    continue
-                if source[i] == "\n":
-                    out.append("\n")
-                i += 1
-            if i < n:
-                i += 3
-            continue
-        # Single-line string literal "..."
-        if ch == '"':
-            out.append('""')
+                continue
+            if source[i] == "\n":
+                out.append("\n")
             i += 1
-            while i < n and source[i] != '"' and source[i] != "\n":
-                if source[i] == "\\" and i + 1 < n:
-                    i += 2
+        return i
+
+    def scan_code(start: int, stop_on_closing_paren: bool) -> int:
+        i = start
+        paren_depth = 1 if stop_on_closing_paren else 0
+        while i < n:
+            ch = source[i]
+            # Line comment
+            if ch == "/" and i + 1 < n and source[i + 1] == "/":
+                i += 2
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+            # Block comment (supports nesting)
+            if ch == "/" and i + 1 < n and source[i + 1] == "*":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        if source[i] == "\n":
+                            out.append("\n")
+                        i += 1
+                out.append(" ")
+                continue
+            # Extended-delimiter raw string (#"..."# or #"""..."""#)
+            if ch == "#":
+                j = i
+                while j < n and source[j] == "#":
+                    j += 1
+                hash_count = j - i
+                if source.startswith('"""', j):
+                    i = consume_string(j + 3, hash_count=hash_count, multiline=True)
                     continue
-                i += 1
-            if i < n and source[i] == '"':
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
+                if j < n and source[j] == '"':
+                    i = consume_string(j + 1, hash_count=hash_count, multiline=False)
+                    continue
+            # Standard multiline or single-line string literal
+            if source.startswith('"""', i):
+                i = consume_string(i + 3, hash_count=0, multiline=True)
+                continue
+            if ch == '"':
+                i = consume_string(i + 1, hash_count=0, multiline=False)
+                continue
+            if stop_on_closing_paren:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        return i + 1
+            out.append(ch)
+            i += 1
+        return i
+
+    scan_code(0, stop_on_closing_paren=False)
     return "".join(out)
 
 

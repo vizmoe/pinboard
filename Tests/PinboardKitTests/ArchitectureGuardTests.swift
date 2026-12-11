@@ -188,4 +188,83 @@ final class ArchitectureGuardTests: XCTestCase {
             XCTAssertEqual(try runChecker(root: root).exitCode, 0)
         }
     }
+
+    func testNegativeControlCatchesInterpolatedDependenciesSuppressionsAndAttributedDeclarations() throws {
+        try withTempFixture([
+            "Core/CoreModel.swift": "struct CoreModel {}\n",
+            "App/AppEntry.swift": "@MainActor final class AppEntry { let c = CoreModel() }\n"
+        ]) { root in
+            XCTAssertEqual(try runChecker(root: root).exitCode, 0)
+
+            // 1. Plain string literal mentioning AppEntry (and raw string with literal \(AppEntry.self)) must pass.
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: """
+                struct CoreModel {
+                    let literal = "AppEntry"
+                    let rawLiteral = #"\\(AppEntry.self)"#
+                }
+                """
+            )
+            XCTAssertEqual(try runChecker(root: root).exitCode, 0)
+
+            // 2. Single-line string interpolation referencing @MainActor AppEntry must fail [DAG].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: "struct CoreModel { let leak = \"\\(AppEntry.self)\" }\n"
+            )
+            let singleInterp = try runChecker(root: root)
+            XCTAssertNotEqual(singleInterp.exitCode, 0)
+            XCTAssertTrue(singleInterp.output.contains("[DAG]"), singleInterp.output)
+
+            // 3. Multiline and nested interpolation referencing AppEntry must fail [DAG].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: """
+                struct CoreModel {
+                    let leak = \"\"\"
+                    outer \\("inner \\(AppEntry.self)")
+                    \"\"\"
+                }
+                """
+            )
+            let nestedInterp = try runChecker(root: root)
+            XCTAssertNotEqual(nestedInterp.exitCode, 0)
+            XCTAssertTrue(nestedInterp.output.contains("[DAG]"), nestedInterp.output)
+
+            // 4. Raw string interpolation \#(...) referencing AppEntry must fail [DAG].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: "struct CoreModel { let leak = #\"raw \\#(AppEntry.self)\"# }\n"
+            )
+            let rawInterp = try runChecker(root: root)
+            XCTAssertNotEqual(rawInterp.exitCode, 0)
+            XCTAssertTrue(rawInterp.output.contains("[DAG]"), rawInterp.output)
+
+            // 5. Forbidden suppression inside interpolation must fail [COMPLEXITY].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: "struct CoreModel { func f() -> String { \"\\(try! JSONEncoder().encode([1]))\" } }\n"
+            )
+            let suppressionInterp = try runChecker(root: root)
+            XCTAssertNotEqual(suppressionInterp.exitCode, 0)
+            XCTAssertTrue(suppressionInterp.output.contains("[COMPLEXITY]"), suppressionInterp.output)
+
+            // 6. Same-line @Attribute on unauthorized public type or public extension must fail [PUBLIC_API].
+            for snippet in [
+                "@MainActor public struct CoreModel {}\n",
+                "public extension String {}\n"
+            ] {
+                try writeFixtureFile(root: root, relPath: "Core/CoreModel.swift", contents: snippet)
+                let pubAttr = try runChecker(root: root)
+                XCTAssertNotEqual(pubAttr.exitCode, 0, "Expected failure for: \(snippet)")
+                XCTAssertTrue(pubAttr.output.contains("[PUBLIC_API]"), pubAttr.output)
+            }
+        }
+    }
 }
