@@ -43,18 +43,26 @@ struct HistoryRecord: Codable, Identifiable, Equatable {
 final class HistoryStore {
     static let shared = HistoryStore()
 
+    private enum PreparedPayload {
+        case text(PinPayloadCodec.EncodedText)
+        case image(image: NSImage, annotationData: Data?, reuseExistingBaseImage: Bool)
+    }
+
     let directory: URL
     private(set) var records: [HistoryRecord] = []
     private var recordRevisions: [UUID: UInt64] = [:]
     private var nextRevision: UInt64 = 1
     var onChange: (() -> Void)?
     var onReadError: ((Error) -> Void)?
+    /// Injectable PNG encoder seam (defaults to `PinPayloadCodec.encodeImage`).
+    var encodeImage: (NSImage) -> Data? = PinPayloadCodec.encodeImage
+    /// Test hook invoked on `ioQueue` before committing an async staged record.
+    var onAsyncStageReady: ((UUID) -> Void)?
 
-    private let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
-    }()
+    private let ioQueue = DispatchQueue(label: "com.pinboard.history-store.io", qos: .utility)
+    private let tokenLock = NSLock()
+    private var writeTokens: [UUID: UInt64] = [:]
+
     private let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -75,6 +83,7 @@ final class HistoryStore {
         let fileManager = FileManager.default
         guard let ids = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
             records = []
+            recordRevisions = [:]
             return
         }
         records = ids.compactMap { name in
@@ -146,16 +155,128 @@ final class HistoryStore {
 
     // MARK: - Writing
 
-    /// Creates or replaces a record's payload. `createdAt` survives updates;
-    /// `updatedAt` moves to now, which is what retention counts from. A failed
-    /// save throws without publishing changes or destroying the previous payload.
+    /// Creates or replaces a record's payload synchronously. `createdAt` survives
+    /// updates; `updatedAt` moves to now, which is what retention counts from. A
+    /// failed save throws without publishing changes or destroying the previous
+    /// payload.
     ///
     /// `textMode` describes text payloads. Omitting it keeps the record's
     /// existing mode, so a caller that does not care about modes never
     /// downgrades a Markdown record.
     @discardableResult
-    func upsert(id: UUID = UUID(), content: PinContent, annotationData: Data? = nil,
-                textMode: TextContentMode? = nil) throws -> UUID {
+    func upsert(
+        id: UUID = UUID(),
+        content: PinContent,
+        annotationData: Data? = nil,
+        textMode: TextContentMode? = nil,
+        reuseExistingBaseImage: Bool = false
+    ) throws -> UUID {
+        let (record, payload) = try prepareWrite(
+            id: id,
+            content: content,
+            annotationData: annotationData,
+            textMode: textMode,
+            reuseExistingBaseImage: reuseExistingBaseImage
+        )
+        let token = advanceWriteToken(for: id)
+        let imageEncoder = encodeImage
+        let baseDirectory = directory
+        try ioQueue.sync {
+            _ = try Self.commitPreparedWrite(
+                record: record,
+                payload: payload,
+                in: baseDirectory,
+                encodeImage: imageEncoder,
+                shouldCommit: { self.isWriteTokenCurrent(token, for: id) }
+            )
+        }
+        publish(record)
+        return id
+    }
+
+    /// Encodes and stages a record on the serial background I/O queue, then
+    /// publishes metadata on the main thread if not superseded or cancelled.
+    func upsertAsync(
+        id: UUID = UUID(),
+        content: PinContent,
+        annotationData: Data? = nil,
+        textMode: TextContentMode? = nil,
+        reuseExistingBaseImage: Bool = false,
+        completion: @escaping (Result<UUID, Error>, Bool) -> Void
+    ) {
+        let prepared: (HistoryRecord, PreparedPayload)
+        do {
+            prepared = try prepareWrite(
+                id: id,
+                content: content,
+                annotationData: annotationData,
+                textMode: textMode,
+                reuseExistingBaseImage: reuseExistingBaseImage
+            )
+        } catch {
+            completion(.failure(error), false)
+            return
+        }
+        let (record, payload) = prepared
+        let token = advanceWriteToken(for: id)
+        let imageEncoder = encodeImage
+        let stageHook = onAsyncStageReady
+        let baseDirectory = directory
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let outcome: Result<Bool, Error> = Result {
+                try Self.commitPreparedWrite(
+                    record: record,
+                    payload: payload,
+                    in: baseDirectory,
+                    encodeImage: imageEncoder,
+                    beforeCommit: { stageHook?(id) },
+                    shouldCommit: { self.isWriteTokenCurrent(token, for: id) }
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.isWriteTokenCurrent(token, for: id) else {
+                    completion(.success(id), true)
+                    return
+                }
+                switch outcome {
+                case .success(let committed):
+                    guard committed else {
+                        completion(.success(id), true)
+                        return
+                    }
+                    self.publish(record, beforeNotify: {
+                        completion(.success(id), false)
+                    })
+                case .failure(let error):
+                    completion(.failure(error), false)
+                }
+            }
+        }
+    }
+
+    /// Invalidates any in-flight async writes for `id` without touching disk.
+    func cancelPendingWrites(for id: UUID) {
+        _ = advanceWriteToken(for: id)
+    }
+
+    /// Invalidates all in-flight async writes for this store.
+    func cancelAllPendingWrites() {
+        tokenLock.lock()
+        for key in writeTokens.keys {
+            writeTokens[key] = (writeTokens[key] ?? 0) &+ 1
+        }
+        tokenLock.unlock()
+    }
+
+    private func prepareWrite(
+        id: UUID,
+        content: PinContent,
+        annotationData: Data?,
+        textMode: TextContentMode?,
+        reuseExistingBaseImage: Bool
+    ) throws -> (HistoryRecord, PreparedPayload) {
         var record = record(id: id) ?? HistoryRecord(
             id: id, kind: content.kind, createdAt: Date(), updatedAt: Date(),
             text: nil, imagePixelSize: nil, hasAnnotations: false
@@ -163,52 +284,111 @@ final class HistoryStore {
         record.updatedAt = Date()
         record.kind = content.kind
 
-        let fileManager = FileManager.default
-        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: staged, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staged) }
-
         switch content {
         case .text(let attributed):
             record.text = attributed.string
             record.textMode = textMode ?? record.textMode ?? .richText
             record.imagePixelSize = nil
             record.hasAnnotations = false
-            guard let encoded = PinPayloadCodec.encodeText(attributed) else { throw SaveError.encodingFailed(.text) }
-            switch encoded {
-            case .rtfd(let data): try data.write(to: staged.appendingPathComponent("content.rtfd"))
-            case .rtf(let data): try data.write(to: staged.appendingPathComponent("content.rtf"))
+            guard let encoded = PinPayloadCodec.encodeText(attributed) else {
+                throw SaveError.encodingFailed(.text)
             }
+            return (record, .text(encoded))
         case .image(let image):
             record.text = nil
             record.textMode = nil
             record.imagePixelSize = image.pixelSize
             record.hasAnnotations = annotationData != nil
-            guard let png = PinPayloadCodec.encodeImage(image) else { throw SaveError.encodingFailed(.image) }
-            try png.write(to: staged.appendingPathComponent("image.png"))
+            return (record, .image(
+                image: image,
+                annotationData: annotationData,
+                reuseExistingBaseImage: reuseExistingBaseImage
+            ))
+        }
+    }
+
+    @discardableResult
+    private static func commitPreparedWrite(
+        record: HistoryRecord,
+        payload: PreparedPayload,
+        in directory: URL,
+        encodeImage: (NSImage) -> Data?,
+        beforeCommit: (() -> Void)? = nil,
+        shouldCommit: () -> Bool
+    ) throws -> Bool {
+        guard shouldCommit() else { return false }
+        let fileManager = FileManager.default
+        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: staged, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: staged) }
+
+        let destination = directory.appendingPathComponent(record.id.uuidString, isDirectory: true)
+        switch payload {
+        case .text(let encoded):
+            switch encoded {
+            case .rtfd(let data): try data.write(to: staged.appendingPathComponent("content.rtfd"))
+            case .rtf(let data): try data.write(to: staged.appendingPathComponent("content.rtf"))
+            }
+        case .image(let image, let annotationData, let reuseExistingBaseImage):
+            let stagedImage = staged.appendingPathComponent("image.png")
+            let existingImage = destination.appendingPathComponent("image.png")
+            if reuseExistingBaseImage, fileManager.fileExists(atPath: existingImage.path) {
+                do {
+                    try fileManager.linkItem(at: existingImage, to: stagedImage)
+                } catch {
+                    try fileManager.copyItem(at: existingImage, to: stagedImage)
+                }
+            } else {
+                guard let png = encodeImage(image) else { throw SaveError.encodingFailed(.image) }
+                try png.write(to: stagedImage)
+            }
             if let annotationData {
                 try annotationData.write(to: staged.appendingPathComponent("annotations.json"))
             }
         }
 
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(record).write(to: staged.appendingPathComponent("record.json"))
+
+        beforeCommit?()
+        guard shouldCommit() else { return false }
+
         // Commit the whole record on the same volume. Readers see either the
         // previous record or the complete replacement, never mixed payloads.
-        let destination = recordDirectory(id)
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: staged)
         } else {
             try fileManager.moveItem(at: staged, to: destination)
         }
-        if let index = records.firstIndex(where: { $0.id == id }) {
+        return true
+    }
+
+    private func publish(_ record: HistoryRecord, beforeNotify: (() -> Void)? = nil) {
+        if let index = records.firstIndex(where: { $0.id == record.id }) {
             records[index] = record
         } else {
             records.append(record)
         }
-        recordRevisions[id] = bumpRevision()
+        recordRevisions[record.id] = bumpRevision()
         records.sort { $0.updatedAt > $1.updatedAt }
+        beforeNotify?()
         onChange?()
-        return id
+    }
+
+    private func advanceWriteToken(for id: UUID) -> UInt64 {
+        tokenLock.lock()
+        let next = (writeTokens[id] ?? 0) &+ 1
+        writeTokens[id] = next
+        tokenLock.unlock()
+        return next
+    }
+
+    private func isWriteTokenCurrent(_ token: UInt64, for id: UUID) -> Bool {
+        tokenLock.lock()
+        let current = writeTokens[id] == token
+        tokenLock.unlock()
+        return current
     }
 
     private enum SaveError: LocalizedError {
@@ -242,16 +422,23 @@ final class HistoryStore {
     /// Publish only successful removals. A batch may partially succeed; failed
     /// records stay visible and the first error is reported after the batch.
     private func removeRecords(where shouldRemove: (HistoryRecord) -> Bool) throws {
+        let targets = records.filter(shouldRemove).map(\.id)
+        for id in targets { _ = advanceWriteToken(for: id) }
         var removed: Set<UUID> = []
         var firstError: Error?
-        for record in records where shouldRemove(record) {
-            do {
-                try FileManager.default.removeItem(at: recordDirectory(record.id))
-                removed.insert(record.id)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                removed.insert(record.id)
-            } catch {
-                if firstError == nil { firstError = error }
+        let baseDirectory = directory
+        ioQueue.sync {
+            let fileManager = FileManager.default
+            for id in targets {
+                let targetDir = baseDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+                do {
+                    try fileManager.removeItem(at: targetDir)
+                    removed.insert(id)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    removed.insert(id)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
         }
         if !removed.isEmpty {

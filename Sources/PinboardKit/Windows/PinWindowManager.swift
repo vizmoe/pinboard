@@ -12,8 +12,17 @@ struct PinContentFactory {
 final class PinWindowManager {
     typealias GestureTapBackend = PinGestureRouter.GestureTapBackend
 
+    enum SaveFailureResolution: Equatable {
+        case retry
+        case discard
+        case keepOpen
+    }
+
     private(set) var pins: [PinWindowController] = []
     var onChange: (() -> Void)?
+    /// Optional handler invoked when closing a pin fails to persist unsaved
+    /// history edits. Defaults to keeping the pin open so edits are never lost.
+    var onCloseSaveFailure: ((PinWindowController, Error) -> SaveFailureResolution)?
 
     /// Loads images referenced by pasted HTML or Markdown. Tests inject a stub.
     var remoteImageLoader: RemoteImageFetching
@@ -133,11 +142,39 @@ final class PinWindowManager {
         return true
     }
 
-    func remove(_ controller: PinWindowController) {
-        historyCoordinator.finishClosing(controller)
+    func prepareToClose(_ controller: PinWindowController, force: Bool = false) -> Bool {
+        if force {
+            historyCoordinator.discardPendingWrites(for: controller)
+            return true
+        }
+        while true {
+            switch historyCoordinator.finishClosing(controller) {
+            case .success:
+                return true
+            case .failure(let error):
+                let resolution = onCloseSaveFailure?(controller, error) ?? .keepOpen
+                switch resolution {
+                case .retry:
+                    continue
+                case .discard:
+                    historyCoordinator.discardPendingWrites(for: controller)
+                    return true
+                case .keepOpen:
+                    return false
+                }
+            }
+        }
+    }
+
+    func finishRemoving(_ controller: PinWindowController) {
         pins.removeAll { $0 === controller }
         controller.manager = nil
         notifyChange()
+    }
+
+    func remove(_ controller: PinWindowController) {
+        _ = historyCoordinator.finishClosing(controller)
+        finishRemoving(controller)
     }
 
     // MARK: - Bulk visibility & lookup
@@ -157,11 +194,20 @@ final class PinWindowManager {
         if visibleCount > 0 { hideAll() } else { showAll() }
     }
 
-    func closeAll() {
-        pins.forEach { $0.closePin() }
-        pins.removeAll()
-        gestureRouter.reset()
+    @discardableResult
+    func closeAll(force: Bool = false) -> Bool {
+        let snapshot = pins
+        var allClosed = true
+        for pin in snapshot {
+            if !pin.closePin(force: force) {
+                allClosed = false
+            }
+        }
+        if pins.isEmpty {
+            gestureRouter.reset()
+        }
         notifyChange()
+        return allClosed
     }
 
     func pin(with id: UUID) -> PinWindowController? {
@@ -193,12 +239,18 @@ final class PinWindowManager {
         historyCoordinator.scheduleWrite(for: controller)
     }
 
-    func flushHistorySync(for controller: PinWindowController) {
+    @discardableResult
+    func flushHistorySync(for controller: PinWindowController) -> Result<Void, Error> {
         historyCoordinator.flush(for: controller)
     }
 
-    func flushAllHistorySyncs() {
+    @discardableResult
+    func flushAllHistorySyncs() -> [(controller: PinWindowController, error: Error)] {
         historyCoordinator.flushAll()
+    }
+
+    func discardPendingHistoryWrites(for controller: PinWindowController) {
+        historyCoordinator.discardPendingWrites(for: controller)
     }
 
     @discardableResult

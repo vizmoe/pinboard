@@ -1,13 +1,19 @@
 import AppKit
 
 public final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let manager = PinWindowManager.shared
+    private let manager: PinWindowManager
     private var menuBarController: MenuBarController?
     private lazy var settingsWindowController = SettingsWindowController()
+    var onTerminateSaveFailure: (([(controller: PinWindowController, error: Error)]) -> PinWindowManager.SaveFailureResolution)?
 
     private var lastRetention: (mode: Preferences.HistoryRetention, days: Double)
 
-    public override init() {
+    public override convenience init() {
+        self.init(manager: .shared)
+    }
+
+    init(manager: PinWindowManager) {
+        self.manager = manager
         lastRetention = (
             mode: Preferences.shared.historyRetention,
             days: Preferences.shared.historyCustomDays
@@ -20,6 +26,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.onHistoryError = { error in
             NSLog("Pinboard history update failed: %@", error.localizedDescription)
             Toast.show("Couldn't update pin history", duration: 3)
+        }
+        manager.onCloseSaveFailure = { [weak self] pin, error in
+            self?.presentCloseSaveFailureAlert(for: pin, error: error) ?? .keepOpen
         }
         manager.historyStore = .shared
         manager.startBackgroundGestureMonitoring()
@@ -38,10 +47,64 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        while true {
+            let failures = manager.flushAllHistorySyncs()
+            guard !failures.isEmpty else { return .terminateNow }
+            let resolution = onTerminateSaveFailure?(failures) ?? presentTerminateSaveFailureAlert(failures)
+            switch resolution {
+            case .retry:
+                continue
+            case .discard:
+                for failure in failures {
+                    manager.discardPendingHistoryWrites(for: failure.controller)
+                }
+                return .terminateNow
+            case .keepOpen:
+                return .terminateCancel
+            }
+        }
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
-        manager.flushAllHistorySyncs()
+        _ = manager.flushAllHistorySyncs()
         manager.stopBackgroundGestureMonitoring()
         HotKeyManager.shared.unregister()
+    }
+
+    private func presentCloseSaveFailureAlert(
+        for pin: PinWindowController,
+        error: Error
+    ) -> PinWindowManager.SaveFailureResolution {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn't Save Pin to History"
+        alert.informativeText = "\(error.localizedDescription)\n\nClosing now will discard unsaved edits to “\(pin.contentView.previewTitle)”."
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Keep Open")
+        alert.addButton(withTitle: "Discard and Close")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .retry
+        case .alertThirdButtonReturn: return .discard
+        default: return .keepOpen
+        }
+    }
+
+    private func presentTerminateSaveFailureAlert(
+        _ failures: [(controller: PinWindowController, error: Error)]
+    ) -> PinWindowManager.SaveFailureResolution {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn't Save \(failures.count) \(failures.count == 1 ? "Pin" : "Pins") to History"
+        alert.informativeText = "\(failures.first?.error.localizedDescription ?? "History could not be written.")\n\nQuitting now will discard unsaved edits."
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Cancel Quit")
+        alert.addButton(withTitle: "Discard and Quit")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .retry
+        case .alertThirdButtonReturn: return .discard
+        default: return .keepOpen
+        }
     }
 
     @objc func preferencesChanged() {
