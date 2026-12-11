@@ -31,10 +31,16 @@ final class PinWindowController: NSObject, NSWindowDelegate {
     weak var manager: PinWindowManager?
 
     private(set) var historyState: HistoryState = .unregistered
+    private(set) var historyRevision: UInt64 = 0
 
     var historyRecordID: UUID? {
         if case .tracked(let id, _) = historyState { return id }
         return nil
+    }
+
+    var isHistoryDirty: Bool {
+        if case .tracked(_, let isDirty) = historyState { return isDirty }
+        return false
     }
 
     var historyWasDeleted: Bool {
@@ -42,6 +48,7 @@ final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     func markHistoryTracked(id: UUID, isDirty: Bool = true) {
+        historyRevision &+= 1
         historyState = .tracked(id: id, isDirty: isDirty)
     }
 
@@ -50,7 +57,14 @@ final class PinWindowController: NSObject, NSWindowDelegate {
         historyState = .tracked(id: id, isDirty: isDirty)
     }
 
+    @discardableResult
+    func bumpHistoryRevision() -> UInt64 {
+        historyRevision &+= 1
+        return historyRevision
+    }
+
     func detachHistory() {
+        historyRevision &+= 1
         historyState = .detached
     }
 
@@ -228,21 +242,24 @@ final class PinWindowController: NSObject, NSWindowDelegate {
             Toast.show("Couldn't copy pin; it remains open", duration: 3)
             return false
         }
-        closePin()
-        return true
+        return closePin()
     }
 
-    func closePin() {
-        guard lifecycleState != .closed else { return }
+    @discardableResult
+    func closePin(force: Bool = false) -> Bool {
+        guard lifecycleState != .closed else { return true }
         endEditing()
+        if let manager, !manager.prepareToClose(self, force: force) {
+            return false
+        }
         rootView.resetPointerState()
         geometry.cancelShadowInvalidation()
         lifecycleState = .closed
         panel.delegate = nil
         panel.orderOut(nil)
-        // Flush history while the view hierarchy is still intact before tearing down `contentView`.
-        manager?.remove(self)
+        manager?.finishRemoving(self)
         panel.contentView = nil
+        return true
     }
 
     // MARK: - Focus

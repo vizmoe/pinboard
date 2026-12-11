@@ -16,7 +16,8 @@ final class HistorySyncTests: XCTestCase {
     }
 
     override func tearDown() {
-        manager.closeAll()
+        manager.onCloseSaveFailure = nil
+        manager.closeAll(force: true)
         manager.historyStore = nil
         manager.onHistoryError = nil
         try? FileManager.default.removeItem(at: directory)
@@ -310,5 +311,190 @@ final class HistorySyncTests: XCTestCase {
         XCTAssertEqual(pin.historyRecordID, id)
         XCTAssertEqual(model.selection, id)
         XCTAssertNotNil(store.entry(id: id))
+    }
+
+    func testSaveFailurePreventsCloseAndCloseAllUntilRecoveredOrDiscarded() throws {
+        let pin = try makePin()
+        let recordID = try XCTUnwrap(pin.historyRecordID)
+        let view = try XCTUnwrap(pin.contentView as? TextPinView)
+        view.beginEditing(at: nil)
+        view.editableTextView.insertText(" +unsaved", replacementRange: NSRange(location: 8, length: 0))
+
+        // Block staging directory creation inside `directory` by making `directory` immutable.
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: directory.path)
+        var locked = true
+        defer {
+            if locked { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: directory.path) }
+        }
+
+        var errors = 0
+        manager.onHistoryError = { _ in errors += 1 }
+
+        XCTAssertFalse(pin.closePin(), "closePin must stay open when history save fails")
+        XCTAssertEqual(pin.lifecycleState, .visible)
+        XCTAssertTrue(pin.isPinVisible)
+        XCTAssertTrue(pin.isHistoryDirty)
+        XCTAssertNotNil(pin.panel.contentView)
+        XCTAssertEqual(manager.count, 1)
+        XCTAssertEqual(errors, 1)
+
+        XCTAssertFalse(manager.closeAll(), "closeAll must not drop pins whose final save failed")
+        XCTAssertEqual(manager.count, 1)
+        XCTAssertTrue(pin.isHistoryDirty)
+
+        // Retry resolution: unlock inside callback and verify pin saves and closes cleanly.
+        manager.onCloseSaveFailure = { [directory = self.directory!] _, _ in
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: directory.path)
+            locked = false
+            return .retry
+        }
+        XCTAssertTrue(pin.closePin())
+        XCTAssertEqual(pin.lifecycleState, .closed)
+        XCTAssertEqual(manager.count, 0)
+        XCTAssertEqual(store.record(id: recordID)?.text, "original +unsaved")
+
+        // Explicit discard resolution closes pin without saving.
+        let second = try makePin()
+        let secondID = try XCTUnwrap(second.historyRecordID)
+        let secondView = try XCTUnwrap(second.contentView as? TextPinView)
+        secondView.beginEditing(at: nil)
+        secondView.editableTextView.insertText(" +discarded", replacementRange: NSRange(location: 8, length: 0))
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: directory.path)
+        locked = true
+        manager.onCloseSaveFailure = { _, _ in .discard }
+        XCTAssertTrue(second.closePin())
+        XCTAssertEqual(manager.count, 0)
+        XCTAssertEqual(store.record(id: secondID)?.text, "original")
+    }
+
+    func testApplicationShouldTerminateCancelsQuitOnSaveFailureAndSupportsRetryOrDiscard() throws {
+        let pin = try makePin()
+        let recordID = try XCTUnwrap(pin.historyRecordID)
+        let view = try XCTUnwrap(pin.contentView as? TextPinView)
+        view.beginEditing(at: nil)
+        view.editableTextView.insertText(" +before-quit", replacementRange: NSRange(location: 8, length: 0))
+
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: directory.path)
+        var locked = true
+        defer {
+            if locked { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: directory.path) }
+        }
+
+        let delegate = AppDelegate(manager: manager)
+        delegate.onTerminateSaveFailure = { failures in
+            XCTAssertEqual(failures.count, 1)
+            XCTAssertTrue(failures[0].controller === pin)
+            return .keepOpen
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateCancel)
+        XCTAssertTrue(pin.isHistoryDirty)
+        XCTAssertEqual(manager.count, 1)
+
+        // Retry path unlocks storage and completes termination after persisting latest edit.
+        delegate.onTerminateSaveFailure = { [directory = self.directory!] _ in
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: directory.path)
+            locked = false
+            return .retry
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow)
+        XCTAssertFalse(pin.isHistoryDirty)
+        XCTAssertEqual(store.record(id: recordID)?.text, "original +before-quit")
+
+        // Discard path allows explicit quit when storage stays broken.
+        view.beginEditing(at: nil)
+        view.editableTextView.insertText(" +drop", replacementRange: NSRange(location: view.editableTextView.string.utf16.count, length: 0))
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: directory.path)
+        locked = true
+        delegate.onTerminateSaveFailure = { _ in .discard }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateNow)
+        XCTAssertFalse(pin.isHistoryDirty)
+    }
+
+    func testAnnotationOnlyEditsDoNotReEncodeBaseImagePNG() throws {
+        var encodeCalls = 0
+        store.encodeImage = { image in
+            encodeCalls += 1
+            return PinPayloadCodec.encodeImage(image)
+        }
+
+        let pin = manager.createPin(content: .image(TestImage.make(width: 120, height: 80, color: .systemBlue)))
+        let recordID = try XCTUnwrap(pin.historyRecordID)
+        XCTAssertEqual(encodeCalls, 1, "initial image pin save encodes base PNG once")
+
+        let view = try XCTUnwrap(pin.contentView as? ImagePinView)
+        for idx in 0..<3 {
+            view.annotationStore.add(Annotation(
+                tool: .rectangle,
+                points: [CGPoint(x: idx * 10, y: 10), CGPoint(x: idx * 10 + 30, y: 40)],
+                style: .current()
+            ))
+            manager.flushHistorySync(for: pin)
+        }
+        XCTAssertEqual(encodeCalls, 1, "pure annotation edits must reuse persisted base image.png")
+
+        let entry = try XCTUnwrap(store.entry(id: recordID))
+        let payload = try AnnotationStore.decode(try XCTUnwrap(entry.annotationData))
+        XCTAssertEqual(payload.annotations.count, 3)
+        if case .image(let restored) = entry.content {
+            XCTAssertEqual(restored.pixelSize, CGSize(width: 120, height: 80))
+        } else {
+            XCTFail("expected image content")
+        }
+
+        // If image.png disappeared from disk, saving gracefully falls back to re-encoding it.
+        try FileManager.default.removeItem(
+            at: directory.appendingPathComponent(recordID.uuidString).appendingPathComponent("image.png")
+        )
+        view.annotationStore.add(Annotation(
+            tool: .ellipse,
+            points: [CGPoint(x: 5, y: 5), CGPoint(x: 25, y: 25)],
+            style: .current()
+        ))
+        manager.flushHistorySync(for: pin)
+        XCTAssertEqual(encodeCalls, 2)
+        XCTAssertNotNil(store.entry(id: recordID))
+    }
+
+    func testAsyncDebouncedSaveRunsOffMainThreadAndPreservesDirtyOnConcurrentEdit() throws {
+        let previousDelay = manager.historyWriteDelay
+        manager.historyWriteDelay = 0.02
+        defer { manager.historyWriteDelay = previousDelay }
+
+        let pin = try makePin()
+        let recordID = try XCTUnwrap(pin.historyRecordID)
+        let view = try XCTUnwrap(pin.contentView as? TextPinView)
+
+        let stageEntered = expectation(description: "async write entered background stage")
+        let allowFirstCommit = DispatchSemaphore(value: 0)
+        var stagedOffMainThread = false
+        var stagedCount = 0
+
+        store.onAsyncStageReady = { _ in
+            stagedCount += 1
+            if stagedCount == 1 {
+                stagedOffMainThread = !Thread.isMainThread
+                stageEntered.fulfill()
+                allowFirstCommit.wait()
+            }
+        }
+
+        view.beginEditing(at: nil)
+        view.editableTextView.insertText("v1", replacementRange: NSRange(location: 0, length: view.editableTextView.string.utf16.count))
+        wait(for: [stageEntered], timeout: 2)
+        XCTAssertTrue(stagedOffMainThread, "debounced staging must run off the main thread")
+
+        // Perform a second edit while v1 is still committing on the background queue.
+        let secondSaved = expectation(description: "v2 saved after v1 completed")
+        store.onChange = { [weak store] in
+            if store?.record(id: recordID)?.text == "v2" {
+                secondSaved.fulfill()
+            }
+        }
+        view.editableTextView.insertText("v2", replacementRange: NSRange(location: 0, length: view.editableTextView.string.utf16.count))
+        allowFirstCommit.signal()
+
+        wait(for: [secondSaved], timeout: 2)
+        XCTAssertEqual(store.record(id: recordID)?.text, "v2")
+        XCTAssertFalse(pin.isHistoryDirty)
     }
 }
