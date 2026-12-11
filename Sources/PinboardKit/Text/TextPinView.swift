@@ -16,6 +16,7 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate, Defer
         get { deferredImages.imageLoader }
         set { deferredImages.imageLoader = newValue }
     }
+    var readHTMLPaste: ((NSPasteboard) -> NSAttributedString?)?
 
     private let scrollView = NSScrollView()
     private let textView: PinTextView
@@ -58,7 +59,13 @@ final class TextPinView: NSView, PinContentDisplaying, NSTextViewDelegate, Defer
         ]
     }
 
-    init(attributedString: NSAttributedString, mode: TextContentMode = .richText, hasExplicitMode: Bool = false) {
+    init(
+        attributedString: NSAttributedString,
+        mode: TextContentMode = .richText,
+        hasExplicitMode: Bool = false,
+        readHTMLPaste: ((NSPasteboard) -> NSAttributedString?)? = nil
+    ) {
+        self.readHTMLPaste = readHTMLPaste
         documentState = TextDocumentState(
             attributedString: attributedString,
             mode: mode,

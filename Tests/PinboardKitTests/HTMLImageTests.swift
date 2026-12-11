@@ -352,4 +352,75 @@ final class HTMLImagePinTests: XCTestCase {
         let image = try XCTUnwrap(storedImage, "the record keeps the real pixels, not the placeholder")
         XCTAssertEqual(image.size, NSSize(width: 400, height: 200))
     }
+
+    func testUnresolvedRemoteImageMetadataSurvivesHistorySaveAndRepin() throws {
+        final class DeferredLoader: RemoteImageFetching {
+            var pending: [(URL, (Data?) -> Void)] = []
+            func fetch(_ url: URL, completion: @escaping (Data?) -> Void) {
+                pending.append((url, completion))
+            }
+        }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = HistoryStore(directory: directory)
+        manager.historyStore = store
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let deferredLoader = DeferredLoader()
+        manager.remoteImageLoader = deferredLoader
+
+        let sourceURL = "https://cdn.discordapp.com/attachments/1/2/pending-chart.png"
+        let pasteboard = discordStylePasteboard(imageSource: sourceURL)
+        guard case .text(let text)? = ClipboardReader.read(from: pasteboard) else {
+            return XCTFail("expected text content")
+        }
+
+        let pin = manager.createPin(content: .text(text))
+        let recordID = try XCTUnwrap(pin.historyRecordID)
+        XCTAssertEqual(deferredLoader.pending.count, 1)
+        // Close and persist BEFORE the remote fetch completes.
+        pin.closePin()
+
+        // Reload from disk: deferred image source attribute must survive RTFD round-trip.
+        let reloadedStore = HistoryStore(directory: directory)
+        let reloadedEntry = try XCTUnwrap(reloadedStore.entry(id: recordID))
+        guard case .text(let restoredText) = reloadedEntry.content else {
+            return XCTFail("expected text entry")
+        }
+        var restoredSource: String?
+        restoredText.enumerateAttribute(DeferredImages.sourceAttribute, in: restoredText.fullRange, options: []) { value, _, _ in
+            if let s = value as? String { restoredSource = s }
+        }
+        XCTAssertEqual(restoredSource, sourceURL, "unresolved remote image source must survive history RTFD persistence")
+
+        // Re-pinning with a resolving loader fetches and installs the real chart pixels.
+        manager.historyStore = reloadedStore
+        manager.remoteImageLoader = loader
+        let repinned = try XCTUnwrap(manager.repin(recordID: recordID))
+        let repinnedView = try XCTUnwrap(repinned.contentView as? TextPinView)
+        XCTAssertEqual(loader.requested.map(\.absoluteString), [sourceURL])
+        let att = try self.attachment(of: repinnedView)
+        XCTAssertEqual(att.image?.size, NSSize(width: 400, height: 200))
+    }
+
+    func testPastingHTMLImageWhileEditingRichTextPinResolvesDeferredImage() throws {
+        let pin = manager.createPin(content: .text(NSAttributedString(string: "Note: ", attributes: TextDefaults.attributes)))
+        let view = try XCTUnwrap(pin.contentView as? TextPinView)
+        view.beginEditing(at: nil)
+        let textView = try XCTUnwrap(view.editableTextView as? PinTextView)
+        textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+
+        let sourceURL = "https://cdn.discordapp.com/attachments/9/9/inline-paste.png"
+        let pasteboard = discordStylePasteboard(imageSource: sourceURL)
+        defer { pasteboard.releaseGlobally() }
+
+        XCTAssertTrue(textView.pasteHTMLFromPasteboard(pasteboard))
+        XCTAssertEqual(loader.requested.map(\.absoluteString), [sourceURL],
+                       "pasting HTML with <img> while editing must tag and fetch deferred images")
+
+        // Image mutation is deferred while editing and installs cleanly once editing ends.
+        view.endEditing()
+        let att = try self.attachment(of: view)
+        XCTAssertEqual(att.image?.size, NSSize(width: 400, height: 200))
+    }
 }

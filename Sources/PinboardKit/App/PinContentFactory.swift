@@ -10,7 +10,8 @@ extension PinContentFactory {
                 return TextPinView(
                     attributedString: attributed,
                     mode: textMode ?? preferences.textMode,
-                    hasExplicitMode: textMode != nil
+                    hasExplicitMode: textMode != nil,
+                    readHTMLPaste: { ClipboardReader.readHTMLPaste(from: $0) }
                 )
             case .image(let image):
                 let payload = try annotationData.map(AnnotationStore.decode)

@@ -44,7 +44,7 @@ final class HistoryStore {
     static let shared = HistoryStore()
 
     private enum PreparedPayload {
-        case text(PinPayloadCodec.EncodedText)
+        case text(PinPayloadCodec.EncodedText, deferredImages: [DeferredImages.PersistedMetadata])
         case image(image: NSImage, annotationData: Data?, reuseExistingBaseImage: Bool)
     }
 
@@ -123,8 +123,12 @@ final class HistoryStore {
             let mode = record.textMode ?? .richText
             let rtfd = try? Data(contentsOf: dir.appendingPathComponent("content.rtfd"))
             let rtf = rtfd == nil ? (try? Data(contentsOf: dir.appendingPathComponent("content.rtf"))) : nil
-            guard let text = PinPayloadCodec.decodeText(rtfd: rtfd, rtf: rtf, plainText: record.text) else {
+            guard var text = PinPayloadCodec.decodeText(rtfd: rtfd, rtf: rtf, plainText: record.text) else {
                 return nil
+            }
+            if let deferredData = try? Data(contentsOf: dir.appendingPathComponent("deferred-images.json")),
+               let metadata = try? decoder.decode([DeferredImages.PersistedMetadata].self, from: deferredData) {
+                text = DeferredImages.restorePersistedMetadata(metadata, into: text)
             }
             return PinContentState(content: .text(text), textMode: mode)
         case .image:
@@ -293,7 +297,8 @@ final class HistoryStore {
             guard let encoded = PinPayloadCodec.encodeText(attributed) else {
                 throw SaveError.encodingFailed(.text)
             }
-            return (record, .text(encoded))
+            let deferred = DeferredImages.extractPersistedMetadata(from: attributed)
+            return (record, .text(encoded, deferredImages: deferred))
         case .image(let image):
             record.text = nil
             record.textMode = nil
@@ -324,10 +329,14 @@ final class HistoryStore {
 
         let destination = directory.appendingPathComponent(record.id.uuidString, isDirectory: true)
         switch payload {
-        case .text(let encoded):
+        case .text(let encoded, let deferredImages):
             switch encoded {
             case .rtfd(let data): try data.write(to: staged.appendingPathComponent("content.rtfd"))
             case .rtf(let data): try data.write(to: staged.appendingPathComponent("content.rtf"))
+            }
+            if !deferredImages.isEmpty {
+                let deferredData = try JSONEncoder().encode(deferredImages)
+                try deferredData.write(to: staged.appendingPathComponent("deferred-images.json"))
             }
         case .image(let image, let annotationData, let reuseExistingBaseImage):
             let stagedImage = staged.appendingPathComponent("image.png")

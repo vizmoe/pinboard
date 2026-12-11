@@ -34,8 +34,9 @@ enum MarkdownLinkSerializer {
                 output.append(segment)
                 return
             }
+            let escapedLabel = escapeMarkdownLinkLabel(core)
             let formattedDestination = formatMarkdownDestination(destination)
-            output.append("\(trimmed.leading)[\(core)](\(formattedDestination))\(trimmed.trailing)")
+            output.append("\(trimmed.leading)[\(escapedLabel)](\(formattedDestination))\(trimmed.trailing)")
         }
         return output
     }
@@ -75,13 +76,39 @@ enum MarkdownLinkSerializer {
         )
     }
 
+    /// Escapes CommonMark inline link label syntax characters so brackets,
+    /// backslashes, code spans, emphasis markers, and angle brackets round-trip
+    /// as literal label text without breaking the surrounding `[...](...)`.
+    private static func escapeMarkdownLinkLabel(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        for ch in normalized {
+            switch ch {
+            case "\\", "[", "]", "`", "*", "_", "~", "<", ">", "!":
+                result.append("\\")
+                result.append(ch)
+            default:
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
     private static func formatMarkdownDestination(_ urlString: String) -> String {
-        let hasWhitespace = urlString.unicodeScalars.contains {
+        let sanitized = urlString
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        let hasWhitespace = sanitized.unicodeScalars.contains {
             CharacterSet.whitespacesAndNewlines.contains($0)
         }
+        let hasAngleBrackets = sanitized.contains("<") || sanitized.contains(">")
         var depth = 0
         var balancedParens = true
-        for ch in urlString {
+        for ch in sanitized {
             if ch == "(" {
                 depth += 1
             } else if ch == ")" {
@@ -93,6 +120,12 @@ enum MarkdownLinkSerializer {
             }
         }
         if depth != 0 { balancedParens = false }
-        return (hasWhitespace || !balancedParens) ? "<\(urlString)>" : urlString
+        if hasWhitespace || !balancedParens || hasAngleBrackets {
+            let angleSafe = sanitized
+                .replacingOccurrences(of: "<", with: "%3C")
+                .replacingOccurrences(of: ">", with: "%3E")
+            return "<\(angleSafe)>"
+        }
+        return sanitized
     }
 }
