@@ -17,6 +17,14 @@ enum ClipboardReader {
         return nil
     }
 
+    /// Reads HTML rich-text content (with deferred `<img>` sources tagged) only
+    /// when HTML is the pasteboard's selected representation (no RTFD/RTF/image).
+    static func readHTMLPaste(from pasteboard: NSPasteboard = .general) -> NSAttributedString? {
+        if nonEmpty(readRTF(from: pasteboard)) != nil { return nil }
+        if readImage(from: pasteboard) != nil { return nil }
+        return nonEmpty(readHTML(from: pasteboard))
+    }
+
     private static func nonEmpty(_ text: NSAttributedString?) -> NSAttributedString? {
         guard let text, text.length > 0 else { return nil }
         return text
@@ -62,8 +70,15 @@ enum ClipboardReader {
 
         let result = NSMutableAttributedString(attributedString: text)
         var attachmentRanges: [NSRange] = []
-        result.enumerateAttribute(.attachment, in: result.fullRange, options: []) { value, range, _ in
-            if value is NSTextAttachment { attachmentRanges.append(range) }
+        result.enumerateAttribute(
+            .attachment,
+            in: result.fullRange,
+            options: .longestEffectiveRangeNotRequired
+        ) { value, range, _ in
+            guard value is NSTextAttachment else { return }
+            for offset in 0..<range.length {
+                attachmentRanges.append(NSRange(location: range.location + offset, length: 1))
+            }
         }
         guard attachmentRanges.count == sources.count else { return text }
 

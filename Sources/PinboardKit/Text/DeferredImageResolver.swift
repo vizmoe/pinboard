@@ -29,14 +29,27 @@ final class DeferredImageResolver {
     }
 
     var imageLoader: RemoteImageFetching = RemoteImageLoader.shared
+    var localFileLoader: LocalImageFetching = LocalImageFileLoader.shared
+    var decodeLimits: DeferredImages.DecodeLimits = .default
+    /// Optional override for downsampling ceiling in tests.
+    var maxDisplayPixelDimensionOverride: CGFloat?
+    var imageDecoder: (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage? = DeferredImages.decodeImage
+
     private(set) var generation: UInt64 = 0
     private var inFlightAttachments: Set<ObjectIdentifier> = []
+    private var activeLocalLoads: [ObjectIdentifier: DeferredImageLoadCancellable] = [:]
     private var failedAttachments: Set<ObjectIdentifier> = []
     private var pendingResults: [PendingResult] = []
 
-    /// Invalidates all in-flight and queued callbacks for prior content.
+    deinit {
+        cancelActiveLocalLoads()
+    }
+
+    /// Invalidates all in-flight and queued callbacks for prior content and
+    /// cancels active local file reads.
     func reset() {
         generation &+= 1
+        cancelActiveLocalLoads()
         inFlightAttachments.removeAll()
         failedAttachments.removeAll()
         pendingResults.removeAll()
@@ -48,11 +61,23 @@ final class DeferredImageResolver {
             let attachmentID = ObjectIdentifier(image.attachment)
             guard !failedAttachments.contains(attachmentID) else { continue }
 
-            if let data = DeferredImages.localData(from: image.source) {
+            switch DeferredImages.classify(image.source) {
+            case .dataURI(let raw):
+                let data = DeferredImages.dataURI(raw, maxBytes: decodeLimits.maxBytes)
                 applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
-            } else if let url = URL(string: image.source),
-                      let scheme = url.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" {
+            case .fileURL(let url):
+                guard inFlightAttachments.insert(attachmentID).inserted else { continue }
+                let handle = localFileLoader.loadFile(at: url, maxBytes: decodeLimits.maxBytes) { [weak self, weak host] data in
+                    guard let self else { return }
+                    self.inFlightAttachments.remove(attachmentID)
+                    self.activeLocalLoads.removeValue(forKey: attachmentID)
+                    guard self.generation == expectedGeneration, let host else { return }
+                    self.applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
+                }
+                if inFlightAttachments.contains(attachmentID) {
+                    activeLocalLoads[attachmentID] = handle
+                }
+            case .remoteURL(let url):
                 guard inFlightAttachments.insert(attachmentID).inserted else { continue }
                 imageLoader.fetch(url) { [weak self, weak host] data in
                     guard let self else { return }
@@ -60,7 +85,7 @@ final class DeferredImageResolver {
                     guard self.generation == expectedGeneration, let host else { return }
                     self.applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
                 }
-            } else {
+            case .unsupported:
                 applyResult(nil, for: image, expectedGeneration: expectedGeneration, host: host)
             }
         }
@@ -76,6 +101,14 @@ final class DeferredImageResolver {
         }
     }
 
+    private func cancelActiveLocalLoads() {
+        let handles = activeLocalLoads.values
+        activeLocalLoads.removeAll()
+        for handle in handles {
+            handle.cancel()
+        }
+    }
+
     private func applyResult(
         _ data: Data?,
         for image: DeferredImage,
@@ -87,7 +120,9 @@ final class DeferredImageResolver {
             pendingResults.append(PendingResult(generation: expectedGeneration, image: image, data: data))
             return
         }
-        if let data, let nsImage = NSImage(data: data), nsImage.isValid {
+        let maxDisplayPixels = maxDisplayPixelDimensionOverride
+            ?? max(1600, ceil(host.wrapWidthForDeferredImages * 2))
+        if let data, let nsImage = imageDecoder(data, maxDisplayPixels, decodeLimits), nsImage.isValid {
             install(nsImage, for: image, host: host)
         } else {
             failedAttachments.insert(ObjectIdentifier(image.attachment))
@@ -95,29 +130,39 @@ final class DeferredImageResolver {
         }
     }
 
+    /// Enumerates attachments individually by character position and identity so
+    /// adjacent attachments referencing the same `sourceAttribute` never coalesce.
     private func deferredImages(in storage: NSTextStorage?) -> [DeferredImage] {
-        guard let storage else { return [] }
+        guard let storage, storage.length > 0 else { return [] }
         var images: [DeferredImage] = []
+        var seen: Set<ObjectIdentifier> = []
         storage.enumerateAttribute(
-            DeferredImages.sourceAttribute,
+            .attachment,
             in: storage.fullRange,
-            options: []
+            options: .longestEffectiveRangeNotRequired
         ) { value, range, _ in
-            guard let source = value as? String,
-                  let attachment = storage.attribute(
-                      .attachment,
-                      at: range.location,
-                      effectiveRange: nil
-                  ) as? NSTextAttachment else { return }
-            images.append(DeferredImage(
-                source: source,
-                alt: storage.attribute(
-                    DeferredImages.altAttribute,
-                    at: range.location,
+            guard value is NSTextAttachment else { return }
+            for offset in 0..<range.length {
+                let location = range.location + offset
+                guard let attachment = storage.attribute(
+                    .attachment,
+                    at: location,
                     effectiveRange: nil
-                ) as? String,
-                attachment: attachment
-            ))
+                ) as? NSTextAttachment,
+                      let source = storage.attribute(
+                          DeferredImages.sourceAttribute,
+                          at: location,
+                          effectiveRange: nil
+                      ) as? String else { continue }
+                let id = ObjectIdentifier(attachment)
+                guard seen.insert(id).inserted else { continue }
+                let alt = storage.attribute(
+                    DeferredImages.altAttribute,
+                    at: location,
+                    effectiveRange: nil
+                ) as? String
+                images.append(DeferredImage(source: source, alt: alt, attachment: attachment))
+            }
         }
         return images
     }
@@ -152,18 +197,34 @@ final class DeferredImageResolver {
         host.deferredImageDidFallbackToAltText()
     }
 
+    /// Locates the exact single-attachment range matching `image.attachment` by
+    /// identity so neighboring attachments with the same source are never touched.
     private func currentRange(of image: DeferredImage, in storage: NSTextStorage) -> NSRange? {
+        guard storage.length > 0 else { return nil }
         var found: NSRange?
         storage.enumerateAttribute(
-            DeferredImages.sourceAttribute,
+            .attachment,
             in: storage.fullRange,
-            options: []
+            options: .longestEffectiveRangeNotRequired
         ) { value, range, stop in
-            guard (value as? String) == image.source,
-                  (storage.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment)
-                    === image.attachment else { return }
-            found = range
-            stop.pointee = true
+            guard value is NSTextAttachment else { return }
+            for offset in 0..<range.length {
+                let location = range.location + offset
+                guard let attachment = storage.attribute(
+                    .attachment,
+                    at: location,
+                    effectiveRange: nil
+                ) as? NSTextAttachment,
+                      attachment === image.attachment,
+                      (storage.attribute(
+                          DeferredImages.sourceAttribute,
+                          at: location,
+                          effectiveRange: nil
+                      ) as? String) == image.source else { continue }
+                found = NSRange(location: location, length: 1)
+                stop.pointee = true
+                return
+            }
         }
         return found
     }

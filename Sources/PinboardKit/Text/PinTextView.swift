@@ -72,7 +72,37 @@ final class PinTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        super.paste(sender)
+        if !pasteHTMLFromPasteboard(.general) {
+            super.paste(sender)
+            concretizeFontsAfterPaste()
+            pinView?.formatToolbar?.syncFromSelection()
+        }
+    }
+
+    @discardableResult
+    func pasteHTMLFromPasteboard(_ pasteboard: NSPasteboard) -> Bool {
+        guard isRichText,
+              let imported = pinView?.readHTMLPaste?(pasteboard),
+              let storage = textStorage else {
+            return false
+        }
+        let targetRange = selectedRange()
+        guard shouldChangeText(in: targetRange, replacementString: imported.string) else {
+            return true
+        }
+        storage.beginEditing()
+        storage.replaceCharacters(in: targetRange, with: imported)
+        storage.endEditing()
+        didChangeText()
+        let caret = NSRange(location: targetRange.location + imported.length, length: 0)
+        setSelectedRange(caret)
+        concretizeFontsAfterPaste()
+        pinView?.resolveDeferredImages()
+        pinView?.formatToolbar?.syncFromSelection()
+        return true
+    }
+
+    private func concretizeFontsAfterPaste() {
         guard isRichText, let storage = textStorage, storage.length > 0 else { return }
         let fullRange = NSRange(location: 0, length: storage.length)
         var replacements: [(NSRange, NSFont)] = []
@@ -95,7 +125,6 @@ final class PinTextView: NSTextView {
         if let font = typingAttributes[.font] as? NSFont {
             typingAttributes[.font] = TextDefaults.concreteFont(for: font)
         }
-        pinView?.formatToolbar?.syncFromSelection()
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

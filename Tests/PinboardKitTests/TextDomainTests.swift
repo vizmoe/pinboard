@@ -186,4 +186,204 @@ final class TextDomainTests: XCTestCase {
         undoManager.undo()
         XCTAssertTrue(formatter.isTraitActive(.italic))
     }
+
+    // MARK: - Adjacent same-source deferred images, link escaping & decode budgets
+
+    func testAdjacentSameSourceAttachmentsResolveAndFallbackIndependently() throws {
+        let png = try XCTUnwrap(HTMLImageSourceTests.makePNG(width: 40, height: 20, color: .systemBlue))
+        let first = NSTextAttachment()
+        let second = NSTextAttachment()
+        let source = "https://example.com/shared.png"
+
+        let mutable = NSMutableAttributedString(string: "\u{FFFC}\u{FFFC}")
+        mutable.addAttributes([
+            .attachment: first,
+            DeferredImages.sourceAttribute: source,
+            DeferredImages.altAttribute: "first-alt"
+        ], range: NSRange(location: 0, length: 1))
+        mutable.addAttributes([
+            .attachment: second,
+            DeferredImages.sourceAttribute: source,
+            DeferredImages.altAttribute: "second-alt"
+        ], range: NSRange(location: 1, length: 1))
+
+        let storage = NSTextStorage(attributedString: mutable)
+        let host = StubDeferredHost(storage: storage)
+        let loader = CapturingImageLoader()
+        let resolver = DeferredImageResolver()
+        resolver.imageLoader = loader
+
+        resolver.resolve(host: host)
+        XCTAssertEqual(loader.requests.count, 2, "each adjacent attachment must trigger its own resolution")
+
+        loader.requests[0].completion(png)
+        XCTAssertNotNil(first.image)
+        XCTAssertNil(second.image)
+        XCTAssertEqual(
+            storage.attribute(DeferredImages.sourceAttribute, at: 1, effectiveRange: nil) as? String,
+            source,
+            "installing the first attachment must not strip the adjacent attachment's source tag"
+        )
+
+        loader.requests[1].completion(png)
+        XCTAssertNotNil(second.image)
+        XCTAssertNil(storage.attribute(DeferredImages.sourceAttribute, at: 0, effectiveRange: nil))
+        XCTAssertNil(storage.attribute(DeferredImages.sourceAttribute, at: 1, effectiveRange: nil))
+        XCTAssertEqual(host.installedRanges.count, 2)
+
+        // Failure case with distinct alt text on two adjacent same-source attachments.
+        let failA = NSTextAttachment()
+        let failB = NSTextAttachment()
+        let failMutable = NSMutableAttributedString(string: "\u{FFFC}\u{FFFC}")
+        failMutable.addAttributes([
+            .attachment: failA,
+            DeferredImages.sourceAttribute: source,
+            DeferredImages.altAttribute: "ALT-A"
+        ], range: NSRange(location: 0, length: 1))
+        failMutable.addAttributes([
+            .attachment: failB,
+            DeferredImages.sourceAttribute: source,
+            DeferredImages.altAttribute: "ALT-B"
+        ], range: NSRange(location: 1, length: 1))
+
+        let failStorage = NSTextStorage(attributedString: failMutable)
+        let failHost = StubDeferredHost(storage: failStorage)
+        let failLoader = CapturingImageLoader()
+        let failResolver = DeferredImageResolver()
+        failResolver.imageLoader = failLoader
+
+        failResolver.resolve(host: failHost)
+        XCTAssertEqual(failLoader.requests.count, 2)
+        failLoader.requests[0].completion(nil)
+        XCTAssertEqual(failStorage.string, "ALT-A\u{FFFC}")
+        failLoader.requests[1].completion(nil)
+        XCTAssertEqual(failStorage.string, "ALT-AALT-B", "each adjacent failure must expand to its own alt text")
+    }
+
+    func testMarkdownLinkSerializerEscapesLabelCharactersAndRoundTripsThroughRenderer() throws {
+        let cases: [(label: String, url: String)] = [
+            ("A]B", "https://example.com/bracket-close"),
+            ("foo[1]", "https://example.com/brackets"),
+            ("code `x` \\ slash", "https://example.com/code-slash"),
+            ("*star* _under_ ~tilde~ <angle> !bang", "https://example.com/punct")
+        ]
+
+        let rich = NSMutableAttributedString(string: "**raw** ")
+        for (index, item) in cases.enumerated() {
+            if index > 0 { rich.append(NSAttributedString(string: " | ")) }
+            rich.append(NSAttributedString(
+                string: item.label,
+                attributes: [.link: try XCTUnwrap(URL(string: item.url))]
+            ))
+        }
+
+        let markdown = MarkdownLinkSerializer.markdownSource(from: rich)
+        XCTAssertTrue(markdown.hasPrefix("**raw** "), "non-link text must remain unescaped raw Markdown")
+
+        let rendered = MarkdownRenderer.render(markdown)
+        var renderedLinks: [(text: String, url: String)] = []
+        rendered.enumerateAttribute(.link, in: rendered.fullRange, options: []) { value, range, _ in
+            guard let url = (value as? URL)?.absoluteString ?? (value as? String) else { return }
+            let text = (rendered.string as NSString).substring(with: range)
+            renderedLinks.append((text, url))
+        }
+
+        XCTAssertEqual(renderedLinks.count, cases.count, "all links must survive CommonMark round-trip: \(markdown)")
+        for (actual, expected) in zip(renderedLinks, cases) {
+            XCTAssertEqual(actual.text, expected.label, "rendered link text must match original label")
+            XCTAssertEqual(actual.url, expected.url, "rendered link destination must match original URL")
+        }
+    }
+
+    func testDeferredImageResourceBudgetsRejectOversizeAndCancelSlowLocalReads() throws {
+        let png = try XCTUnwrap(HTMLImageSourceTests.makePNG(width: 240, height: 120, color: .systemOrange))
+
+        // 1. Oversize data: URI rejected before decode.
+        let dataURI = "data:image/png;base64,\(png.base64EncodedString())"
+        XCTAssertNil(DeferredImages.dataURI(dataURI, maxBytes: 16))
+        XCTAssertEqual(DeferredImages.dataURI(dataURI, maxBytes: png.count + 64), png)
+
+        // 2. Oversize local file rejected by bounded reader.
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        try png.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        XCTAssertNil(DeferredImages.readBoundedFile(at: tempFile, maxBytes: 16, isCancelled: { false }))
+        XCTAssertEqual(DeferredImages.readBoundedFile(at: tempFile, maxBytes: png.count + 64, isCancelled: { false }), png)
+
+        // 3. ImageIO preflight rejects images exceeding pixel/dimension limits before full decode.
+        let tightDim = DeferredImages.DecodeLimits(maxBytes: 1024 * 1024, maxPixelDimension: 100, maxPixelCount: 10_000_000, maxFrameCount: 10)
+        XCTAssertNil(DeferredImages.decodeImage(png, maxDisplayPixelDimension: 400, limits: tightDim))
+        let tightPixels = DeferredImages.DecodeLimits(maxBytes: 1024 * 1024, maxPixelDimension: 1000, maxPixelCount: 5_000, maxFrameCount: 10)
+        XCTAssertNil(DeferredImages.decodeImage(png, maxDisplayPixelDimension: 400, limits: tightPixels))
+
+        // 4. Downsampling caps decoded dimensions to display target while preserving aspect ratio.
+        let downsampled = try XCTUnwrap(DeferredImages.decodeImage(png, maxDisplayPixelDimension: 80, limits: .default))
+        XCTAssertLessThanOrEqual(max(downsampled.pixelSize.width, downsampled.pixelSize.height), 80.5)
+        XCTAssertEqual(downsampled.pixelSize.width / downsampled.pixelSize.height, 2.0, accuracy: 0.1)
+
+        // 5. Injectable slow local file reader does not block resolve() and cancels cleanly on reset().
+        final class StubLocalHandle: DeferredImageLoadCancellable {
+            var isCancelled = false
+            func cancel() { isCancelled = true }
+        }
+        final class CapturingLocalLoader: LocalImageFetching {
+            var requests: [(url: URL, maxBytes: Int, handle: StubLocalHandle, completion: (Data?) -> Void)] = []
+            func loadFile(at url: URL, maxBytes: Int, completion: @escaping (Data?) -> Void) -> DeferredImageLoadCancellable {
+                let handle = StubLocalHandle()
+                requests.append((url, maxBytes, handle, completion))
+                return handle
+            }
+        }
+
+        let attachment = NSTextAttachment()
+        let storage = NSTextStorage(attributedString: NSAttributedString(
+            string: "\u{FFFC}",
+            attributes: [
+                .attachment: attachment,
+                DeferredImages.sourceAttribute: tempFile.absoluteString
+            ]
+        ))
+        let host = StubDeferredHost(storage: storage)
+        let localLoader = CapturingLocalLoader()
+        let resolver = DeferredImageResolver()
+        resolver.localFileLoader = localLoader
+
+        resolver.resolve(host: host)
+        XCTAssertEqual(localLoader.requests.count, 1, "file: URLs must load asynchronously through LocalImageFetching")
+        XCTAssertNil(attachment.image, "slow local file read must not block resolve()")
+
+        resolver.reset()
+        XCTAssertTrue(localLoader.requests[0].handle.isCancelled, "reset() must cancel in-flight local file reads")
+        localLoader.requests[0].completion(png)
+        XCTAssertNil(attachment.image, "cancelled local callback must not mutate attachment")
+
+        // 6. Real LocalImageFileLoader resolves temp PNG asynchronously off main thread.
+        let realAttachment = NSTextAttachment()
+        let realStorage = NSTextStorage(attributedString: NSAttributedString(
+            string: "\u{FFFC}",
+            attributes: [
+                .attachment: realAttachment,
+                DeferredImages.sourceAttribute: tempFile.absoluteString
+            ]
+        ))
+        let installed = expectation(description: "real local file loaded asynchronously")
+        final class AsyncHost: DeferredImageHost {
+            let storage: NSTextStorage
+            let onInstall: () -> Void
+            init(storage: NSTextStorage, onInstall: @escaping () -> Void) {
+                self.storage = storage
+                self.onInstall = onInstall
+            }
+            var textStorageForDeferredImages: NSTextStorage? { storage }
+            var wrapWidthForDeferredImages: CGFloat { 300 }
+            var shouldDeferImageMutation: Bool { false }
+            func deferredImageDidInstall(in range: NSRange) { onInstall() }
+            func deferredImageDidFallbackToAltText() {}
+        }
+        let realHost = AsyncHost(storage: realStorage) { installed.fulfill() }
+        let realResolver = DeferredImageResolver()
+        realResolver.resolve(host: realHost)
+        wait(for: [installed], timeout: 2)
+        XCTAssertNotNil(realAttachment.image)
+    }
 }
