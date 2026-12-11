@@ -149,4 +149,41 @@ final class ImagePinTests: XCTestCase {
         XCTAssertEqual(pin.panel.frame, originalFrame,
                        "restoring the original image must restore the uncropped window dimensions")
     }
+
+    func testNarrowAndShortCropsPreserveAspectRatioWhenHittingMinimumPinSize() throws {
+        let (pin, view) = try makePin(width: 800, height: 600)
+        pin.setFrame(NSRect(x: 100, y: 200, width: 400, height: 300))
+        let originalFrame = pin.panel.frame
+
+        // Narrow crop (20x200, ratio 0.1): scaled 10x100 hits minWidth=60 -> must scale uniformly to 60x600.
+        view.annotationStore.setCrop(CGRect(x: 100, y: 100, width: 20, height: 200))
+        XCTAssertGreaterThanOrEqual(pin.panel.frame.width, view.minimumPinSize.width)
+        XCTAssertGreaterThanOrEqual(pin.panel.frame.height, view.minimumPinSize.height)
+        XCTAssertEqual(pin.panel.frame.width / pin.panel.frame.height, 20.0 / 200.0, accuracy: 0.02,
+                       "narrow crop hitting minimum width must scale uniformly to keep aspect ratio")
+        XCTAssertEqual(pin.panel.frame.width, 60, accuracy: 1)
+        XCTAssertEqual(pin.panel.frame.height, 600, accuracy: 1)
+
+        view.annotationStore.undoManager.undo()
+        XCTAssertEqual(pin.panel.frame, originalFrame, "undo after narrow crop restores original window frame")
+
+        view.annotationStore.undoManager.redo()
+        XCTAssertEqual(pin.panel.frame.size, CGSize(width: 60, height: 600),
+                       "redo restores proportional narrow crop window size")
+
+        view.annotationStore.reset()
+        XCTAssertEqual(pin.panel.frame, originalFrame)
+
+        // Short crop (400x20, ratio 20.0): scaled 200x10 hits minHeight=40 -> must scale uniformly to 800x40.
+        view.annotationStore.setCrop(CGRect(x: 100, y: 100, width: 400, height: 20))
+        XCTAssertGreaterThanOrEqual(pin.panel.frame.width, view.minimumPinSize.width)
+        XCTAssertGreaterThanOrEqual(pin.panel.frame.height, view.minimumPinSize.height)
+        XCTAssertEqual(pin.panel.frame.width / pin.panel.frame.height, 400.0 / 20.0, accuracy: 0.5,
+                       "short crop hitting minimum height must scale uniformly to keep aspect ratio")
+        XCTAssertEqual(pin.panel.frame.width, 800, accuracy: 1)
+        XCTAssertEqual(pin.panel.frame.height, 40, accuracy: 1)
+
+        view.annotationStore.undoManager.undo()
+        XCTAssertEqual(pin.panel.frame, originalFrame)
+    }
 }

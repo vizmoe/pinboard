@@ -348,4 +348,52 @@ final class SmartRedactionTests: XCTestCase {
         popoverView.showResult(SmartRedactionScanResult(candidates: []), selectedCategories: SmartRedactionCategory.defaultSelected, coalescedCount: 0)
         XCTAssertFalse(applyButton.isEnabled)
     }
+
+    func testCoalescingAndPerCategoryDedupNeverShrinkCoverageAcrossOverlapsAndOrderings() {
+        let boxA = CGRect(x: 10, y: 10, width: 100, height: 20)
+        // Overlaps boxA by 90% (width 90 of 100) while extending 10px past boxA's right edge.
+        let boxB = CGRect(x: 20, y: 10, width: 100, height: 20)
+        // Strictly contained inside boxA — safe to drop.
+        let contained = CGRect(x: 30, y: 12, width: 40, height: 14)
+
+        let candidatesForward = [
+            SmartRedactionCandidate(category: .email, rect: boxA, matchedText: "a@b.co"),
+            SmartRedactionCandidate(category: .text, rect: boxB, matchedText: "b@b.co"),
+            SmartRedactionCandidate(category: .verificationCode, rect: contained, matchedText: "123456")
+        ]
+        let candidatesReversed = Array(candidatesForward.reversed())
+
+        let forward = SmartRedactionScanResult(candidates: candidatesForward)
+            .coalescedRects(for: [.email, .text, .verificationCode])
+        let reversed = SmartRedactionScanResult(candidates: candidatesReversed)
+            .coalescedRects(for: [.email, .text, .verificationCode])
+
+        XCTAssertEqual(forward, reversed, "coalescing must be invariant to input order")
+        XCTAssertEqual(forward.count, 2, "only the strictly contained box may be removed")
+        XCTAssertTrue(forward.contains(boxA))
+        XCTAssertTrue(forward.contains(boxB))
+
+        // Verify every point in every input candidate is covered by the coalesced output union.
+        for rect in [boxA, boxB, contained] {
+            for dx in stride(from: CGFloat(1), to: rect.width, by: 4) {
+                for dy in stride(from: CGFloat(1), to: rect.height, by: 4) {
+                    let pt = CGPoint(x: rect.minX + dx, y: rect.minY + dy)
+                    XCTAssertTrue(
+                        forward.contains { $0.contains(pt) },
+                        "coalesced output dropped covered point \(pt) from \(rect)"
+                    )
+                }
+            }
+        }
+
+        // Same-category partial overlap (90% overlap) through SmartRedactionClassifier.classify
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let lines = [
+            syntheticLine("foo@example.com", rect: CGRect(x: 20, y: 40, width: 140, height: 20)),
+            syntheticLine("foo@example.com", rect: CGRect(x: 32, y: 40, width: 140, height: 20))
+        ]
+        let classified = SmartRedactionClassifier.classify(lines: lines, bounds: bounds)
+        let emailBoxes = classified.filter { $0.category == .email }.map(\.rect)
+        XCTAssertEqual(emailBoxes.count, 2, "same-category 90% partial overlap must keep both boxes so edge coverage cannot shrink")
+    }
 }

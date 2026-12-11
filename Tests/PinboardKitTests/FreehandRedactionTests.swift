@@ -283,4 +283,100 @@ final class FreehandRedactionTests: XCTestCase {
         view.annotationStore.undoManager.undo()
         XCTAssertTrue(view.annotationStore.annotations.isEmpty)
     }
+
+    func testCurvedFreehandStrokeHasIdenticalCoverageMaskAcrossSolidMosaicAndBlur() throws {
+        // Use a high-contrast alternating color checkerboard (red/cyan 4x4) so mosaic/blur
+        // never accidentally matches an unmodified base pixel.
+        let width = 200
+        let height = 160
+        let baseRep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        baseRep.size = CGSize(width: width, height: height)
+        let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: baseRep))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        for row in 0..<(height / 4) {
+            for col in 0..<(width / 4) {
+                let color = (row + col).isMultiple(of: 2)
+                    ? NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+                    : NSColor(srgbRed: 0, green: 1, blue: 1, alpha: 1)
+                color.setFill()
+                NSRect(x: col * 4, y: row * 4, width: 4, height: 4).fill()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let baseImage = NSImage(size: baseRep.size)
+        baseImage.addRepresentation(baseRep)
+        let baselineRendered = try ImageCompositor.renderFullImage(
+            baseImage: baseImage,
+            baseCGImage: baseImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            annotations: [],
+            cropRect: nil,
+            effects: nil
+        )
+        let baselineRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(baselineRendered.pngData())))
+
+        // Sharp V-turn where quadratic Bézier midpoint (91.25, 98.75) diverges by >20px from
+        // the old doubled-control-point cubic Bézier midpoint (95.625, 119.375).
+        let curvedPoints = [
+            CGPoint(x: 30, y: 30),
+            CGPoint(x: 100, y: 140),
+            CGPoint(x: 170, y: 30)
+        ]
+
+        func renderMask(for redactionStyle: AnnotationRedactionStyle) throws -> Set<String> {
+            var style = AnnotationStyle(colorHex: "#808080", lineWidth: 3, fontSize: 18)
+            style.redactionStyle = redactionStyle
+            style.redactionShape = .freehand
+            let stroke = Annotation(tool: .blur, points: curvedPoints, style: style)
+            let rendered = try ImageCompositor.renderImage(
+                baseImage,
+                payload: AnnotationStore.Payload(annotations: [stroke], cropRect: nil)
+            )
+            let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(rendered.pngData())))
+            var changed: Set<String> = []
+            for y in stride(from: 20, to: 150, by: 2) {
+                for x in stride(from: 20, to: 180, by: 2) {
+                    let yTop = height - 1 - y
+                    let before = try XCTUnwrap(baselineRep.colorAt(x: x, y: yTop)?.usingColorSpace(.sRGB))
+                    let after = try XCTUnwrap(rep.colorAt(x: x, y: yTop)?.usingColorSpace(.sRGB))
+                    let delta = abs(before.redComponent - after.redComponent)
+                        + abs(before.greenComponent - after.greenComponent)
+                        + abs(before.blueComponent - after.blueComponent)
+                    if delta > 0.02 {
+                        changed.insert("\(x),\(y)")
+                    }
+                }
+            }
+            return changed
+        }
+
+        let solidMask = try renderMask(for: .solid)
+        let mosaicMask = try renderMask(for: .mosaic)
+        let blurMask = try renderMask(for: .blur)
+
+        XCTAssertFalse(solidMask.isEmpty)
+        // Point on quadratic Bézier curve midpoint (92, 98) must be covered in all three styles.
+        XCTAssertTrue(solidMask.contains("92,98"))
+        XCTAssertTrue(mosaicMask.contains("92,98"))
+        XCTAssertTrue(blurMask.contains("92,98"))
+        // Point at old cubic apex (96, 120) must be uncovered in all three styles.
+        XCTAssertFalse(solidMask.contains("96,120"))
+        XCTAssertFalse(mosaicMask.contains("96,120"))
+        XCTAssertFalse(blurMask.contains("96,120"))
+        // Solid, mosaic, and blur masks must match across the entire curved stroke.
+        XCTAssertEqual(solidMask, mosaicMask, "solid and mosaic freehand strokes must share identical geometry")
+        XCTAssertEqual(solidMask, blurMask, "solid and blur freehand strokes must share identical geometry")
+
+        // Hit-testing uses the same quadratic curve geometry.
+        var style = AnnotationStyle(colorHex: "#1E88E5", lineWidth: 3, fontSize: 18)
+        style.redactionStyle = .solid
+        style.redactionShape = .freehand
+        let stroke = Annotation(tool: .blur, points: curvedPoints, style: style)
+        XCTAssertTrue(stroke.hitTest(CGPoint(x: 91, y: 99), textSizer: AnnotationRenderer.textSize))
+        XCTAssertFalse(stroke.hitTest(CGPoint(x: 96, y: 124), textSizer: AnnotationRenderer.textSize))
+    }
 }

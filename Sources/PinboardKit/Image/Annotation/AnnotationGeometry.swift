@@ -117,6 +117,33 @@ enum AnnotationGeometry {
         max(lineWidth * 5, 16)
     }
 
+    static func smoothCGPath(through points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        guard points.count > 2 else {
+            points.dropFirst().forEach { path.addLine(to: $0) }
+            return path
+        }
+        for index in 1..<(points.count - 1) {
+            let current = points[index]
+            let next = points[index + 1]
+            let mid = CGPoint(x: (current.x + next.x) / 2, y: (current.y + next.y) / 2)
+            path.addQuadCurve(to: mid, control: current)
+        }
+        path.addLine(to: points[points.count - 1])
+        return path
+    }
+
+    static func strokedSmoothCGPath(through points: [CGPoint], width: CGFloat) -> CGPath {
+        smoothCGPath(through: points).copy(
+            strokingWithWidth: max(width, 0.5),
+            lineCap: .round,
+            lineJoin: .round,
+            miterLimit: 4
+        )
+    }
+
     static func boundingBox(
         for annotation: Annotation,
         textSizer: (Annotation) -> CGSize
@@ -156,21 +183,18 @@ enum AnnotationGeometry {
     ) -> Bool {
         switch annotation.tool {
         case .freehand:
+            guard annotation.points.count >= 2 else { return false }
             let tolerance = max(annotation.style.lineWidth, 6)
-            return zip(annotation.points, annotation.points.dropFirst()).contains {
-                distance(from: point, toSegment: $0, $1) <= tolerance * 1.5
-            }
+            return strokedSmoothCGPath(through: annotation.points, width: tolerance * 3).contains(point)
         case .highlight where annotation.effectiveHighlightMode == .freehand:
+            guard annotation.points.count >= 2 else { return false }
             let tolerance = max(annotation.style.lineWidth * 2, 10)
-            return zip(annotation.points, annotation.points.dropFirst()).contains {
-                distance(from: point, toSegment: $0, $1) <= tolerance
-            }
+            return strokedSmoothCGPath(through: annotation.points, width: tolerance * 2).contains(point)
         case .blur where annotation.effectiveRedactionShape == .freehand,
              .mosaic where annotation.effectiveRedactionShape == .freehand:
+            guard annotation.points.count >= 2 else { return false }
             let tolerance = max(redactionBrushWidth(for: annotation.style.lineWidth) / 2, 10)
-            return zip(annotation.points, annotation.points.dropFirst()).contains {
-                distance(from: point, toSegment: $0, $1) <= tolerance
-            }
+            return strokedSmoothCGPath(through: annotation.points, width: tolerance * 2).contains(point)
         case .arrow:
             guard annotation.points.count >= 2 else { return false }
             let samples = annotation.points.count >= 3

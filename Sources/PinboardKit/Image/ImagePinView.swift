@@ -170,7 +170,8 @@ final class ImagePinView: NSView, PinContentDisplaying {
             cropRect: annotationStore.cropRect,
             pixelSize: pixelSize,
             windowSize: window?.frame.size,
-            minimumPinSize: minimumPinSize
+            minimumPinSize: minimumPinSize,
+            maximumPinSize: window.map { PinGeometry.maxPinSize(on: $0.screen) }
         )
         cropGeometryState = transition.nextState
         if let targetSize = transition.targetWindowSize {
@@ -204,7 +205,8 @@ final class ImagePinView: NSView, PinContentDisplaying {
         let size = CropWindowGeometry.croppedWindowSize(
             for: sourceRect.size,
             displayScale: displayScale,
-            minimumPinSize: minimumPinSize
+            minimumPinSize: minimumPinSize,
+            maximumPinSize: window.map { PinGeometry.maxPinSize(on: $0.screen) }
         )
         resize(to: size)
     }
