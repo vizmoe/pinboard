@@ -33,11 +33,28 @@ enum CropWindowGeometry {
     static func croppedWindowSize(
         for sourceSize: CGSize,
         displayScale: (x: CGFloat, y: CGFloat),
-        minimumPinSize: CGSize
+        minimumPinSize: CGSize,
+        maximumPinSize: CGSize? = nil
     ) -> CGSize {
-        CGSize(
-            width: max((sourceSize.width * displayScale.x).rounded(), minimumPinSize.width),
-            height: max((sourceSize.height * displayScale.y).rounded(), minimumPinSize.height)
+        guard sourceSize.width > 0, sourceSize.height > 0 else { return minimumPinSize }
+        let positiveScales = [displayScale.x, displayScale.y].filter { $0 > 0 }
+        let baseScale = positiveScales.min() ?? 1
+        var width = sourceSize.width * baseScale
+        var height = sourceSize.height * baseScale
+
+        if let maxSize = maximumPinSize, maxSize.width > 0, maxSize.height > 0 {
+            let down = min(maxSize.width / width, maxSize.height / height, 1)
+            width *= down
+            height *= down
+        }
+        if width < minimumPinSize.width || height < minimumPinSize.height {
+            let up = max(minimumPinSize.width / width, minimumPinSize.height / height)
+            width *= up
+            height *= up
+        }
+        return CGSize(
+            width: max(width.rounded(), minimumPinSize.width),
+            height: max(height.rounded(), minimumPinSize.height)
         )
     }
 
@@ -46,7 +63,8 @@ enum CropWindowGeometry {
         cropRect: CGRect?,
         pixelSize: CGSize,
         windowSize: CGSize?,
-        minimumPinSize: CGSize
+        minimumPinSize: CGSize,
+        maximumPinSize: CGSize? = nil
     ) -> (nextState: State, targetWindowSize: CGSize?) {
         let currentSourceSize = cropRect?.size ?? pixelSize
         let previousSize = currentState.sourceSize
@@ -64,7 +82,8 @@ enum CropWindowGeometry {
             let nextWindowSize = croppedWindowSize(
                 for: currentSourceSize,
                 displayScale: scale,
-                minimumPinSize: minimumPinSize
+                minimumPinSize: minimumPinSize,
+                maximumPinSize: maximumPinSize
             )
             if let beforeCrop, cropRect != nil {
                 return (

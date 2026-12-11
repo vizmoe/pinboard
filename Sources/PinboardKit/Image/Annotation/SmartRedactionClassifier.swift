@@ -70,26 +70,30 @@ struct SmartRedactionScanResult: Equatable {
         Set(candidates.map(\.category))
     }
 
-    /// Deduplicates candidates whose areas are already covered by a larger or
-    /// nearly identical selected region (e.g. when both Emails and All Text are checked).
+    /// Deduplicates candidates whose areas are completely covered by a larger or
+    /// identical selected region (e.g. when both Emails and All Text are checked),
+    /// without ever shrinking the covered union.
     func coalescedRects(for categories: Set<SmartRedactionCategory>) -> [CGRect] {
         let filtered: [CGRect] = activeCandidates(for: categories).compactMap { candidate in
-            let rect = candidate.rect
+            let rect = candidate.rect.standardized
             return (rect.width > 1 && rect.height > 1) ? rect : nil
         }
         let rects = filtered.sorted { lhs, rhs in
-            (lhs.width * lhs.height) > (rhs.width * rhs.height)
+            let lhsArea = lhs.width * lhs.height
+            let rhsArea = rhs.width * rhs.height
+            if lhsArea != rhsArea { return lhsArea > rhsArea }
+            if lhs.minX != rhs.minX { return lhs.minX < rhs.minX }
+            if lhs.minY != rhs.minY { return lhs.minY < rhs.minY }
+            if lhs.width != rhs.width { return lhs.width > rhs.width }
+            return lhs.height > rhs.height
         }
 
         var kept: [CGRect] = []
         for rect in rects {
-            let area = rect.width * rect.height
-            let redundant = kept.contains { existing in
-                let overlap = existing.intersection(rect)
-                guard !overlap.isNull else { return false }
-                return (overlap.width * overlap.height) / area >= 0.85
+            let contained = kept.contains { existing in
+                existing.contains(rect)
             }
-            if !redundant { kept.append(rect) }
+            if !contained { kept.append(rect) }
         }
         return kept
     }
@@ -355,17 +359,30 @@ enum SmartRedactionClassifier {
     }
 
     private static func deduplicatePerCategory(_ candidates: [SmartRedactionCandidate]) -> [SmartRedactionCandidate] {
+        let valid = candidates.compactMap { candidate -> SmartRedactionCandidate? in
+            let rect = candidate.rect.standardized
+            guard rect.width > 1, rect.height > 1 else { return nil }
+            return SmartRedactionCandidate(
+                category: candidate.category,
+                rect: rect,
+                matchedText: candidate.matchedText
+            )
+        }.sorted { lhs, rhs in
+            let lhsArea = lhs.rect.width * lhs.rect.height
+            let rhsArea = rhs.rect.width * rhs.rect.height
+            if lhsArea != rhsArea { return lhsArea > rhsArea }
+            if lhs.rect.minX != rhs.rect.minX { return lhs.rect.minX < rhs.rect.minX }
+            if lhs.rect.minY != rhs.rect.minY { return lhs.rect.minY < rhs.rect.minY }
+            if lhs.rect.width != rhs.rect.width { return lhs.rect.width > rhs.rect.width }
+            return lhs.rect.height > rhs.rect.height
+        }
+
         var kept: [SmartRedactionCandidate] = []
-        for candidate in candidates {
-            guard candidate.rect.width > 1, candidate.rect.height > 1 else { continue }
-            let area = candidate.rect.width * candidate.rect.height
-            let duplicate = kept.contains { existing in
-                guard existing.category == candidate.category else { return false }
-                let overlap = existing.rect.intersection(candidate.rect)
-                guard !overlap.isNull else { return false }
-                return (overlap.width * overlap.height) / area >= 0.85
+        for candidate in valid {
+            let contained = kept.contains { existing in
+                existing.category == candidate.category && existing.rect.contains(candidate.rect)
             }
-            if !duplicate { kept.append(candidate) }
+            if !contained { kept.append(candidate) }
         }
         return kept
     }

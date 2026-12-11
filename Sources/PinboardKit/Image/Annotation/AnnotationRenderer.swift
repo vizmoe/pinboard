@@ -161,12 +161,10 @@ enum AnnotationRenderer {
 
         case .freehand:
             guard annotation.points.count >= 2 else { return }
-            color.setStroke()
-            let path = smoothPath(through: annotation.points)
-            path.lineWidth = width
-            path.lineCapStyle = .round
-            path.lineJoinStyle = .round
-            path.stroke()
+            let cg = context.cgContext
+            cg.addPath(AnnotationGeometry.strokedSmoothCGPath(through: annotation.points, width: width))
+            cg.setFillColor(color.cgColor)
+            cg.fillPath()
 
         case .highlight:
             drawHighlight(annotation, color: color, width: width, rect: rect, in: context)
@@ -198,12 +196,11 @@ enum AnnotationRenderer {
         context.compositingOperation = .multiply
         if annotation.effectiveHighlightMode == .freehand {
             guard annotation.points.count >= 2 else { return }
-            color.withAlphaComponent(0.35).setStroke()
-            let path = smoothPath(through: annotation.points)
-            path.lineWidth = max(width * 4, 14)
-            path.lineCapStyle = .round
-            path.lineJoinStyle = .round
-            path.stroke()
+            let cg = context.cgContext
+            let strokeWidth = max(width * 4, 14)
+            cg.addPath(AnnotationGeometry.strokedSmoothCGPath(through: annotation.points, width: strokeWidth))
+            cg.setFillColor(color.withAlphaComponent(0.35).cgColor)
+            cg.fillPath()
         } else {
             color.withAlphaComponent(0.35).setFill()
             NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
@@ -279,7 +276,7 @@ enum AnnotationRenderer {
         if annotation.effectiveRedactionShape == .freehand {
             guard annotation.points.count >= 2 else { return }
             let brushWidth = AnnotationGeometry.redactionBrushWidth(for: annotation.style.lineWidth)
-            let path = smoothCGPath(through: annotation.points)
+            let stroked = AnnotationGeometry.strokedSmoothCGPath(through: annotation.points, width: brushWidth)
             let scale = max(10, min(48, baseBlock))
             let filtered: CGImage?
             switch annotation.effectiveRedactionStyle {
@@ -290,22 +287,13 @@ enum AnnotationRenderer {
             case .blur:
                 filtered = effects?.secureBlur(radius: scale)
             }
+            let cg = context.cgContext
             guard let filtered else {
-                color.withAlphaComponent(1).setStroke()
-                let strokePath = smoothPath(through: annotation.points)
-                strokePath.lineWidth = brushWidth
-                strokePath.lineCapStyle = .round
-                strokePath.lineJoinStyle = .round
-                strokePath.stroke()
+                cg.addPath(stroked)
+                cg.setFillColor(color.withAlphaComponent(1).cgColor)
+                cg.fillPath()
                 return
             }
-            let cg = context.cgContext
-            let stroked = path.copy(
-                strokingWithWidth: brushWidth,
-                lineCap: .round,
-                lineJoin: .round,
-                miterLimit: 4
-            )
             cg.addPath(stroked)
             cg.clip()
             cg.draw(filtered, in: CGRect(origin: .zero, size: imageSize))
@@ -333,21 +321,7 @@ enum AnnotationRenderer {
     }
 
     static func smoothCGPath(through points: [CGPoint]) -> CGPath {
-        let path = CGMutablePath()
-        guard let first = points.first else { return path }
-        path.move(to: first)
-        guard points.count > 2 else {
-            points.dropFirst().forEach { path.addLine(to: $0) }
-            return path
-        }
-        for index in 1..<(points.count - 1) {
-            let current = points[index]
-            let next = points[index + 1]
-            let mid = CGPoint(x: (current.x + next.x) / 2, y: (current.y + next.y) / 2)
-            path.addQuadCurve(to: mid, control: current)
-        }
-        path.addLine(to: points[points.count - 1])
-        return path
+        AnnotationGeometry.smoothCGPath(through: points)
     }
 
     static func arrowPath(from start: CGPoint, to end: CGPoint, width: CGFloat) -> NSBezierPath {
@@ -356,23 +330,5 @@ enum AnnotationRenderer {
 
     static func arrowPath(points: [CGPoint], width: CGFloat) -> NSBezierPath {
         AnnotationArrowPath.path(points: points, width: width)
-    }
-
-    static func smoothPath(through points: [CGPoint]) -> NSBezierPath {
-        let path = NSBezierPath()
-        guard let first = points.first else { return path }
-        path.move(to: first)
-        guard points.count > 2 else {
-            points.dropFirst().forEach { path.line(to: $0) }
-            return path
-        }
-        for index in 1..<(points.count - 1) {
-            let current = points[index]
-            let next = points[index + 1]
-            let mid = CGPoint(x: (current.x + next.x) / 2, y: (current.y + next.y) / 2)
-            path.curve(to: mid, controlPoint1: current, controlPoint2: current)
-        }
-        path.line(to: points[points.count - 1])
-        return path
     }
 }
