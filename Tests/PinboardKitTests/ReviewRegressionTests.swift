@@ -35,7 +35,7 @@ final class ReviewRegressionTests: XCTestCase {
         canvas.mouseDown(with: event)
         let field = try XCTUnwrap(canvas.subviews.compactMap { $0 as? NSTextField }.first)
         field.stringValue = "Latest draft"
-        _ = image.renderedImage()
+        _ = try image.renderedImage()
         XCTAssertEqual(image.annotationStore.annotations.first?.text, "Latest draft")
     }
 

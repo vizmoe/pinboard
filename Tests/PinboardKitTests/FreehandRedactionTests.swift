@@ -47,7 +47,7 @@ final class FreehandRedactionTests: XCTestCase {
         let solidStroke = Annotation(tool: .blur, points: strokePoints, style: solidStyle)
         XCTAssertEqual(solidStroke.effectiveRedactionShape, .freehand)
 
-        let renderedSolid = ImageCompositor.renderImage(
+        let renderedSolid = try ImageCompositor.renderImage(
             baseImage,
             payload: AnnotationStore.Payload(annotations: [solidStroke], cropRect: nil)
         )
@@ -69,7 +69,7 @@ final class FreehandRedactionTests: XCTestCase {
             points: [CGPoint(x: 80, y: 60), CGPoint(x: 120, y: 100)],
             style: rectSolidStyle
         )
-        let renderedRect = ImageCompositor.renderImage(
+        let renderedRect = try ImageCompositor.renderImage(
             baseImage,
             payload: AnnotationStore.Payload(annotations: [rectSolid], cropRect: nil)
         )
@@ -92,7 +92,7 @@ final class FreehandRedactionTests: XCTestCase {
             style.redactionStyle = styleKind
             style.redactionShape = .freehand
             let stroke = Annotation(tool: .mosaic, points: strokePoints, style: style)
-            let rendered = ImageCompositor.renderImage(
+            let rendered = try ImageCompositor.renderImage(
                 baseImage,
                 payload: AnnotationStore.Payload(annotations: [stroke], cropRect: nil)
             )

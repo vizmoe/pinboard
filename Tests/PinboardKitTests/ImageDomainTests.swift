@@ -22,7 +22,7 @@ final class ImageDomainTests: XCTestCase {
             cropRect: CGRect(x: 50, y: 20, width: 100, height: 60)
         )
 
-        let full = ImageCompositor.renderImage(base, payload: payload)
+        let full = try ImageCompositor.renderImage(base, payload: payload)
         XCTAssertEqual(full.pixelSize.width, 100, accuracy: 1)
         XCTAssertEqual(full.pixelSize.height, 60, accuracy: 1)
 
@@ -30,9 +30,70 @@ final class ImageDomainTests: XCTestCase {
         let pixel = try XCTUnwrap(rep.colorAt(x: 50, y: 30)?.usingColorSpace(.sRGB))
         XCTAssertGreaterThan(pixel.redComponent, pixel.greenComponent + 0.2)
 
-        let preview = ImageCompositor.renderImage(base, payload: payload, fitting: CGSize(width: 50, height: 50))
+        let preview = try ImageCompositor.renderImage(base, payload: payload, fitting: CGSize(width: 50, height: 50))
         XCTAssertLessThanOrEqual(preview.size.width, 50.5)
         XCTAssertLessThanOrEqual(preview.size.height, 50.5)
+    }
+
+    func testCompositorFailureNeverFallsBackToUnredactedBaseImage() throws {
+        let base = TestImage.make(width: 200, height: 100, color: .white)
+        var style = AnnotationStyle(colorHex: "#000000", lineWidth: 4, fontSize: 18)
+        style.redactionStyle = .solid
+        let redaction = Annotation(
+            tool: .blur,
+            points: [CGPoint(x: 0, y: 0), CGPoint(x: 200, y: 100)],
+            style: style
+        )
+        let payload = AnnotationStore.Payload(
+            annotations: [redaction],
+            cropRect: CGRect(x: 20, y: 10, width: 100, height: 60)
+        )
+
+        let failingBitmapBackend = ImageCompositor.RenderBackend(
+            makeBitmap: { _, _ in nil },
+            makeContext: ImageCompositor.RenderBackend.live.makeContext,
+            makePreview: { _, _ in nil }
+        )
+        let failingContextBackend = ImageCompositor.RenderBackend(
+            makeBitmap: ImageCompositor.RenderBackend.live.makeBitmap,
+            makeContext: { _ in nil },
+            makePreview: { _, _ in nil }
+        )
+
+        XCTAssertThrowsError(try ImageCompositor.renderImage(base, payload: payload, backend: failingBitmapBackend)) { error in
+            XCTAssertEqual(error as? ImageCompositor.CompositingError, .bitmapAllocationFailed)
+        }
+        XCTAssertThrowsError(try ImageCompositor.renderImage(base, payload: payload, backend: failingContextBackend)) { error in
+            XCTAssertEqual(error as? ImageCompositor.CompositingError, .graphicsContextFailed)
+        }
+        XCTAssertThrowsError(try ImageCompositor.renderImage(
+            base,
+            payload: payload,
+            fitting: CGSize(width: 80, height: 80),
+            backend: failingBitmapBackend
+        )) { error in
+            XCTAssertEqual(error as? ImageCompositor.CompositingError, .bitmapAllocationFailed)
+        }
+
+        // Fault-inject globally to verify copy, copyAndClose, exportPNGData, and menuPreview stay fail-closed.
+        let pin = manager.createPin(content: .image(base), annotations: payload)
+        let view = try XCTUnwrap(pin.contentView as? ImagePinView)
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name(UUID().uuidString))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString("preserve-me", forType: .string)
+
+        let originalBackend = ImageCompositor.backend
+        ImageCompositor.backend = failingContextBackend
+        defer { ImageCompositor.backend = originalBackend }
+
+        XCTAssertFalse(view.copy(to: pasteboard), "copy must fail when compositing fails")
+        XCTAssertEqual(pasteboard.string(forType: .string), "preserve-me", "failed copy must not clear pasteboard")
+        XCTAssertFalse(pin.copyAndClose(to: pasteboard), "copyAndClose must fail when compositing fails")
+        XCTAssertEqual(pasteboard.string(forType: .string), "preserve-me")
+        XCTAssertEqual(manager.count, 1, "pin must stay open when compositing fails")
+        XCTAssertTrue(pin.isPinVisible)
+        XCTAssertThrowsError(try view.exportPNGData(), "export must not write raw unredacted pixels")
+        XCTAssertNil(view.menuPreview(fitting: CGSize(width: 120, height: 80)))
     }
 
     func testCanvasTransformStaysFiniteOnZeroBoundsOrZeroSource() {

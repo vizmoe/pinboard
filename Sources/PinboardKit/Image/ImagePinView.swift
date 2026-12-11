@@ -212,7 +212,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
     // MARK: - PinContentDisplaying
 
     func menuPreview(fitting maxSize: CGSize) -> NSImage? {
-        ImageCompositor.renderPreview(
+        try? ImageCompositor.renderPreview(
             baseCGImage: baseCGImage,
             pixelSize: pixelSize,
             annotations: canvas.previewAnnotations,
@@ -241,7 +241,10 @@ final class ImagePinView: NSView, PinContentDisplaying {
         return CGSize(width: pixels.width / scale, height: pixels.height / scale)
     }
 
-    func currentContent() -> PinContent { .image(renderedImage()) }
+    func currentContent() -> PinContent {
+        if let rendered = try? renderedImage() { return .image(rendered) }
+        return annotationStore.isEmpty ? .image(baseImage) : .image(NSImage(size: .zero))
+    }
 
     func captureState() -> PinContentState {
         PinContentState(
@@ -256,7 +259,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
 
     @discardableResult
     func copy(to pasteboard: NSPasteboard) -> Bool {
-        let image = renderedImage()
+        guard let image = try? renderedImage() else { return false }
         pasteboard.clearContents()
         return pasteboard.writeObjects([image])
     }
@@ -333,9 +336,19 @@ final class ImagePinView: NSView, PinContentDisplaying {
 
     // MARK: - Export
 
-    func renderedImage() -> NSImage {
+    enum ExportError: LocalizedError {
+        case pngEncodingFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .pngEncodingFailed: return "PNG encoding failed."
+            }
+        }
+    }
+
+    func renderedImage() throws -> NSImage {
         canvas.commitTextEditor()
-        return ImageCompositor.renderFullImage(
+        return try ImageCompositor.renderFullImage(
             baseImage: baseImage,
             baseCGImage: baseCGImage,
             annotations: annotationStore.annotations,
@@ -344,11 +357,20 @@ final class ImagePinView: NSView, PinContentDisplaying {
         )
     }
 
+    func exportPNGData() throws -> Data {
+        let image = try renderedImage()
+        guard let data = image.pngData() else { throw ExportError.pngEncodingFailed }
+        return data
+    }
+
     func saveToFile() {
-        guard let data = renderedImage().pngData() else {
+        let data: Data
+        do {
+            data = try exportPNGData()
+        } catch {
             let alert = NSAlert()
             alert.messageText = "Could Not Save Image"
-            alert.informativeText = "PNG encoding failed."
+            alert.informativeText = error.localizedDescription
             alert.runModal()
             return
         }

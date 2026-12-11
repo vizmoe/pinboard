@@ -44,7 +44,7 @@ final class ImagePinTests: XCTestCase {
             style: style
         ))
 
-        let exported = view.renderedImage()
+        let exported = try view.renderedImage()
         let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(exported.pngData())))
         let pixel = try XCTUnwrap(rep.colorAt(x: 200, y: 150)?.usingColorSpace(.sRGB))
         XCTAssertGreaterThan(pixel.redComponent, pixel.greenComponent + 0.2, "highlight must tint the export")
@@ -52,16 +52,16 @@ final class ImagePinTests: XCTestCase {
 
     func testCropIsNonDestructiveAndUndoable() throws {
         let (_, view) = try makePin(width: 400, height: 300)
-        XCTAssertEqual(view.renderedImage().pixelSize.width, 400, accuracy: 1)
+        XCTAssertEqual(try view.renderedImage().pixelSize.width, 400, accuracy: 1)
 
         view.annotationStore.setCrop(CGRect(x: 50, y: 40, width: 200, height: 100))
-        let cropped = view.renderedImage()
+        let cropped = try view.renderedImage()
         XCTAssertEqual(cropped.pixelSize.width, 200, accuracy: 1)
         XCTAssertEqual(cropped.pixelSize.height, 100, accuracy: 1)
 
         view.annotationStore.undoManager.undo()
         XCTAssertNil(view.annotationStore.cropRect)
-        XCTAssertEqual(view.renderedImage().pixelSize.width, 400, accuracy: 1, "original pixels are kept")
+        XCTAssertEqual(try view.renderedImage().pixelSize.width, 400, accuracy: 1, "original pixels are kept")
     }
 
     func testResetRestoresOriginalImage() throws {
@@ -74,7 +74,7 @@ final class ImagePinTests: XCTestCase {
         view.annotationStore.setCrop(CGRect(x: 0, y: 0, width: 100, height: 100))
         view.annotationStore.reset()
         XCTAssertTrue(view.annotationStore.isEmpty)
-        XCTAssertEqual(view.renderedImage().pixelSize.width, 400, accuracy: 1)
+        XCTAssertEqual(try view.renderedImage().pixelSize.width, 400, accuracy: 1)
     }
 
     func testEachEditIsOneUndoStep() throws {
@@ -112,16 +112,16 @@ final class ImagePinTests: XCTestCase {
         XCTAssertEqual(restoredView.baseImage.pixelSize, CGSize(width: 400, height: 300))
         XCTAssertEqual(restoredView.annotationStore.annotations, view.annotationStore.annotations)
         XCTAssertEqual(restoredView.annotationStore.cropRect, view.annotationStore.cropRect)
-        let original = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(view.renderedImage().pngData())))
-        let roundTrip = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(restoredView.renderedImage().pngData())))
+        let original = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(try view.renderedImage().pngData())))
+        let roundTrip = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(try restoredView.renderedImage().pngData())))
         let expected = try XCTUnwrap(original.colorAt(x: 100, y: 50)?.usingColorSpace(.sRGB))
         let actual = try XCTUnwrap(roundTrip.colorAt(x: 100, y: 50)?.usingColorSpace(.sRGB))
         XCTAssertEqual(actual.greenComponent, expected.greenComponent, accuracy: 0.01,
                        "restoring must not apply the highlight twice")
 
         restoredView.annotationStore.reset()
-        XCTAssertEqual(restoredView.renderedImage().pixelSize, CGSize(width: 400, height: 300))
-        let reset = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(restoredView.renderedImage().pngData())))
+        XCTAssertEqual(try restoredView.renderedImage().pixelSize, CGSize(width: 400, height: 300))
+        let reset = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(try restoredView.renderedImage().pngData())))
         let pixel = try XCTUnwrap(reset.colorAt(x: 200, y: 150)?.usingColorSpace(.sRGB))
         XCTAssertEqual(pixel.greenComponent, 1, accuracy: 0.01,
                        "reset must recover untinted original pixels")
