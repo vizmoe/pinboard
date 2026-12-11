@@ -68,10 +68,24 @@ final class SmartRedactionScanCoordinator {
     private final class Waiter {
         let id = UUID()
         let completion: (Result<SmartRedactionScanResult, Error>) -> Void
-        weak var handle: SmartRedactionScanHandle?
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            let value = cancelled
+            lock.unlock()
+            return value
+        }
 
         init(completion: @escaping (Result<SmartRedactionScanResult, Error>) -> Void) {
             self.completion = completion
+        }
+
+        func markCancelled() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
         }
     }
 
@@ -128,10 +142,10 @@ final class SmartRedactionScanCoordinator {
         stateLock.unlock()
 
         let handle = SmartRedactionScanHandle { [weak self, weak job] in
+            waiter.markCancelled()
             guard let self, let job else { return }
             self.cancelWaiter(waiter.id, in: job)
         }
-        waiter.handle = handle
 
         if shouldEnqueue {
             detectionQueue.async { [weak self] in
@@ -218,7 +232,7 @@ final class SmartRedactionScanCoordinator {
 
         guard !cancelled, !waiters.isEmpty else { return }
         DispatchQueue.main.async {
-            for waiter in waiters where waiter.handle?.isCancelled != true {
+            for waiter in waiters where !waiter.isCancelled {
                 waiter.completion(outcome)
             }
         }

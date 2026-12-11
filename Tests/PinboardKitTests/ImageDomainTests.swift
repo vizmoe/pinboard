@@ -96,6 +96,33 @@ final class ImageDomainTests: XCTestCase {
         XCTAssertNil(view.menuPreview(fitting: CGSize(width: 120, height: 80)))
     }
 
+    func testImageCompositorRejectsNonFiniteAndOverflowingSourceRectsWithoutTrapping() {
+        let base = TestImage.make(width: 100, height: 100, color: .white)
+        let badCrops: [CGRect] = [
+            CGRect(x: 0, y: 0, width: CGFloat.nan, height: 50),
+            CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 50),
+            CGRect(x: CGFloat.nan, y: 0, width: 50, height: 50),
+            CGRect(x: 0, y: 0, width: 1e20, height: 50),
+            CGRect(x: 0, y: 0, width: 50_000, height: 50_000)
+        ]
+        for crop in badCrops {
+            let payload = AnnotationStore.Payload(annotations: [], cropRect: crop)
+            XCTAssertThrowsError(try ImageCompositor.renderImage(base, payload: payload)) { error in
+                XCTAssertEqual(error as? ImageCompositor.CompositingError, .invalidSourceRect)
+            }
+            XCTAssertThrowsError(
+                try ImageCompositor.renderImage(base, payload: payload, fitting: CGSize(width: 200, height: 200))
+            ) { error in
+                XCTAssertEqual(error as? ImageCompositor.CompositingError, .invalidSourceRect)
+            }
+        }
+        XCTAssertThrowsError(
+            try ImageCompositor.renderImage(base, payload: nil, fitting: CGSize(width: CGFloat.nan, height: 100))
+        ) { error in
+            XCTAssertEqual(error as? ImageCompositor.CompositingError, .invalidPreviewSize)
+        }
+    }
+
     func testCanvasTransformStaysFiniteOnZeroBoundsOrZeroSource() {
         let zeroBounds = CanvasTransform(
             sourceRect: CGRect(x: 10, y: 20, width: 200, height: 100),

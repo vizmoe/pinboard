@@ -42,15 +42,23 @@ enum CropWindowGeometry {
         var width = sourceSize.width * baseScale
         var height = sourceSize.height * baseScale
 
-        if let maxSize = maximumPinSize, maxSize.width > 0, maxSize.height > 0 {
-            let down = min(maxSize.width / width, maxSize.height / height, 1)
-            width *= down
-            height *= down
-        }
         if width < minimumPinSize.width || height < minimumPinSize.height {
             let up = max(minimumPinSize.width / width, minimumPinSize.height / height)
             width *= up
             height *= up
+        }
+        if let maxSize = maximumPinSize, maxSize.width > 0, maxSize.height > 0 {
+            let effectiveMaxW = max(maxSize.width, minimumPinSize.width)
+            let effectiveMaxH = max(maxSize.height, minimumPinSize.height)
+            if width > effectiveMaxW || height > effectiveMaxH {
+                let down = min(effectiveMaxW / width, effectiveMaxH / height, 1)
+                width *= down
+                height *= down
+            }
+            return CGSize(
+                width: min(max(width.rounded(), minimumPinSize.width), effectiveMaxW),
+                height: min(max(height.rounded(), minimumPinSize.height), effectiveMaxH)
+            )
         }
         return CGSize(
             width: max(width.rounded(), minimumPinSize.width),

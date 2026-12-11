@@ -186,4 +186,54 @@ final class ImagePinTests: XCTestCase {
         view.annotationStore.undoManager.undo()
         XCTAssertEqual(pin.panel.frame, originalFrame)
     }
+
+    func testExtremeStripCropsRespectMaximumPinSizeStayOnScreenAndRestoreOnUndo() throws {
+        let maxSize = CGSize(width: 800, height: 500)
+        let minSize = CGSize(width: 60, height: 40)
+
+        let tallStrip = CropWindowGeometry.croppedWindowSize(
+            for: CGSize(width: 10, height: 600),
+            displayScale: (x: 0.5, y: 0.5),
+            minimumPinSize: minSize,
+            maximumPinSize: maxSize
+        )
+        XCTAssertGreaterThanOrEqual(tallStrip.width, minSize.width)
+        XCTAssertGreaterThanOrEqual(tallStrip.height, minSize.height)
+        XCTAssertLessThanOrEqual(tallStrip.width, maxSize.width)
+        XCTAssertLessThanOrEqual(tallStrip.height, maxSize.height,
+                                 "minimumPinSize upscaling must not blow past maximumPinSize")
+
+        let wideStrip = CropWindowGeometry.croppedWindowSize(
+            for: CGSize(width: 800, height: 10),
+            displayScale: (x: 0.5, y: 0.5),
+            minimumPinSize: minSize,
+            maximumPinSize: maxSize
+        )
+        XCTAssertGreaterThanOrEqual(wideStrip.width, minSize.width)
+        XCTAssertGreaterThanOrEqual(wideStrip.height, minSize.height)
+        XCTAssertLessThanOrEqual(wideStrip.width, maxSize.width,
+                                 "minimumPinSize upscaling must not exceed maximumPinSize width")
+        XCTAssertLessThanOrEqual(wideStrip.height, maxSize.height)
+
+        let (_, stripView) = try makePin(width: 10, height: 600)
+        let ideal = stripView.idealSize(fitting: maxSize)
+        XCTAssertLessThanOrEqual(ideal.width, maxSize.width)
+        XCTAssertLessThanOrEqual(ideal.height, maxSize.height)
+
+        // End-to-end pin crop with extreme strip stays within screen visibleFrame and restores on undo.
+        let (pin, view) = try makePin(width: 1000, height: 800)
+        let visible = PinGeometry.visibleFrame(for: pin.panel.screen)
+        let startFrame = NSRect(x: visible.minX + 40, y: visible.minY + 40, width: 400, height: 320)
+        pin.setFrame(startFrame)
+        let originalFrame = pin.panel.frame
+
+        view.annotationStore.setCrop(CGRect(x: 0, y: 0, width: 10, height: 800))
+        let screenMax = PinGeometry.maxPinSize(on: pin.panel.screen)
+        XCTAssertLessThanOrEqual(pin.panel.frame.height, screenMax.height + 1)
+        XCTAssertGreaterThanOrEqual(pin.panel.frame.minY, visible.minY - 1,
+                                    "cropped pin window must remain clamped inside screen visibleFrame")
+
+        view.annotationStore.undoManager.undo()
+        XCTAssertEqual(pin.panel.frame, originalFrame, "undo restores exact pre-crop window frame")
+    }
 }
