@@ -3,25 +3,245 @@ import CoreML
 import Foundation
 import Vision
 
+/// Cancellable handle returned by `SmartRedactionDetector.detectAsync`.
+final class SmartRedactionScanHandle {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var onCancel: (() -> Void)?
+
+    var isCancelled: Bool {
+        lock.lock()
+        let value = cancelled
+        lock.unlock()
+        return value
+    }
+
+    init(onCancel: (() -> Void)? = nil) {
+        self.onCancel = onCancel
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let callback = onCancel
+        onCancel = nil
+        lock.unlock()
+        callback?()
+    }
+}
+
+/// Manages queued Vision detection jobs with cancellation, active `VNRequest`
+/// interruption, and in-flight coalescing across identical image/crop requests.
+final class SmartRedactionScanCoordinator {
+    typealias Runner = (
+        CGImage,
+        CGSize?,
+        CGRect?,
+        _ isCancelled: @escaping () -> Bool,
+        _ registerRequests: @escaping ([VNRequest]) -> Void
+    ) throws -> SmartRedactionScanResult
+
+    private struct ScanKey: Hashable {
+        let imageID: ObjectIdentifier
+        let imageWidth: CGFloat?
+        let imageHeight: CGFloat?
+        let cropX: CGFloat?
+        let cropY: CGFloat?
+        let cropWidth: CGFloat?
+        let cropHeight: CGFloat?
+
+        init(cgImage: CGImage, imageSize: CGSize?, cropRect: CGRect?) {
+            self.imageID = ObjectIdentifier(cgImage)
+            self.imageWidth = imageSize?.width
+            self.imageHeight = imageSize?.height
+            self.cropX = cropRect?.origin.x
+            self.cropY = cropRect?.origin.y
+            self.cropWidth = cropRect?.size.width
+            self.cropHeight = cropRect?.size.height
+        }
+    }
+
+    private final class Waiter {
+        let id = UUID()
+        let completion: (Result<SmartRedactionScanResult, Error>) -> Void
+        weak var handle: SmartRedactionScanHandle?
+
+        init(completion: @escaping (Result<SmartRedactionScanResult, Error>) -> Void) {
+            self.completion = completion
+        }
+    }
+
+    private final class InFlightJob {
+        let key: ScanKey
+        var waiters: [UUID: Waiter] = [:]
+        var activeRequests: [VNRequest] = []
+        var isCancelled = false
+
+        init(key: ScanKey) {
+            self.key = key
+        }
+    }
+
+    static let shared = SmartRedactionScanCoordinator()
+
+    private let detectionQueue: DispatchQueue
+    private let runner: Runner
+    private let stateLock = NSLock()
+    private var inFlight: [ScanKey: InFlightJob] = [:]
+
+    init(
+        queueLabel: String = "com.pinboard.smart-redaction",
+        runner: @escaping Runner = SmartRedactionDetector.detectCancellable
+    ) {
+        self.detectionQueue = DispatchQueue(label: queueLabel, qos: .userInitiated)
+        self.runner = runner
+    }
+
+    @discardableResult
+    func detectAsync(
+        in cgImage: CGImage,
+        imageSize: CGSize? = nil,
+        cropRect: CGRect? = nil,
+        completion: @escaping (Result<SmartRedactionScanResult, Error>) -> Void
+    ) -> SmartRedactionScanHandle {
+        let key = ScanKey(cgImage: cgImage, imageSize: imageSize, cropRect: cropRect)
+        let waiter = Waiter(completion: completion)
+        let job: InFlightJob
+        let shouldEnqueue: Bool
+
+        stateLock.lock()
+        if let existing = inFlight[key], !existing.isCancelled {
+            existing.waiters[waiter.id] = waiter
+            job = existing
+            shouldEnqueue = false
+        } else {
+            let created = InFlightJob(key: key)
+            created.waiters[waiter.id] = waiter
+            inFlight[key] = created
+            job = created
+            shouldEnqueue = true
+        }
+        stateLock.unlock()
+
+        let handle = SmartRedactionScanHandle { [weak self, weak job] in
+            guard let self, let job else { return }
+            self.cancelWaiter(waiter.id, in: job)
+        }
+        waiter.handle = handle
+
+        if shouldEnqueue {
+            detectionQueue.async { [weak self] in
+                self?.execute(job: job, cgImage: cgImage, imageSize: imageSize, cropRect: cropRect)
+            }
+        }
+        return handle
+    }
+
+    private func cancelWaiter(_ waiterID: UUID, in job: InFlightJob) {
+        var requestsToCancel: [VNRequest] = []
+        stateLock.lock()
+        job.waiters.removeValue(forKey: waiterID)
+        if job.waiters.isEmpty {
+            job.isCancelled = true
+            if inFlight[job.key] === job {
+                inFlight.removeValue(forKey: job.key)
+            }
+            requestsToCancel = job.activeRequests
+            job.activeRequests = []
+        }
+        stateLock.unlock()
+
+        for request in requestsToCancel {
+            request.cancel()
+        }
+    }
+
+    private func isJobCancelled(_ job: InFlightJob) -> Bool {
+        stateLock.lock()
+        let cancelled = job.isCancelled
+        stateLock.unlock()
+        return cancelled
+    }
+
+    private func setActiveRequests(_ requests: [VNRequest], for job: InFlightJob) {
+        var cancelImmediately: [VNRequest] = []
+        stateLock.lock()
+        if job.isCancelled {
+            cancelImmediately = requests
+            job.activeRequests = []
+        } else {
+            job.activeRequests = requests
+        }
+        stateLock.unlock()
+
+        for request in cancelImmediately {
+            request.cancel()
+        }
+    }
+
+    private func execute(
+        job: InFlightJob,
+        cgImage: CGImage,
+        imageSize: CGSize?,
+        cropRect: CGRect?
+    ) {
+        guard !isJobCancelled(job) else { return }
+        let outcome = Result {
+            try runner(
+                cgImage,
+                imageSize,
+                cropRect,
+                { [weak self, weak job] in
+                    guard let self, let job else { return true }
+                    return self.isJobCancelled(job)
+                },
+                { [weak self, weak job] requests in
+                    guard let self, let job else { return }
+                    self.setActiveRequests(requests, for: job)
+                }
+            )
+        }
+        setActiveRequests([], for: job)
+
+        stateLock.lock()
+        if inFlight[job.key] === job {
+            inFlight.removeValue(forKey: job.key)
+        }
+        let cancelled = job.isCancelled
+        let waiters = Array(job.waiters.values)
+        job.waiters.removeAll()
+        stateLock.unlock()
+
+        guard !cancelled, !waiters.isEmpty else { return }
+        DispatchQueue.main.async {
+            for waiter in waiters where waiter.handle?.isCancelled != true {
+                waiter.completion(outcome)
+            }
+        }
+    }
+}
+
 /// Offline sensitive-content detector backed by macOS Vision (`VNDetectBarcodesRequest`
 /// and `VNRecognizeTextRequest`). Returns candidate rects in full base-image bottom-left
 /// pixel coordinates, respecting any active `cropRect`.
 enum SmartRedactionDetector {
-    private static let detectionQueue = DispatchQueue(
-        label: "com.pinboard.smart-redaction",
-        qos: .userInitiated
-    )
-
+    @discardableResult
     static func detectAsync(
         in cgImage: CGImage,
         imageSize: CGSize? = nil,
         cropRect: CGRect? = nil,
         completion: @escaping (Result<SmartRedactionScanResult, Error>) -> Void
-    ) {
-        detectionQueue.async {
-            let outcome = Result { try detect(in: cgImage, imageSize: imageSize, cropRect: cropRect) }
-            DispatchQueue.main.async { completion(outcome) }
-        }
+    ) -> SmartRedactionScanHandle {
+        SmartRedactionScanCoordinator.shared.detectAsync(
+            in: cgImage,
+            imageSize: imageSize,
+            cropRect: cropRect,
+            completion: completion
+        )
     }
 
     static func detect(
@@ -29,6 +249,23 @@ enum SmartRedactionDetector {
         imageSize: CGSize? = nil,
         cropRect: CGRect? = nil
     ) throws -> SmartRedactionScanResult {
+        try detectCancellable(
+            in: cgImage,
+            imageSize: imageSize,
+            cropRect: cropRect,
+            isCancelled: { false },
+            registerRequests: { _ in }
+        )
+    }
+
+    static func detectCancellable(
+        in cgImage: CGImage,
+        imageSize: CGSize? = nil,
+        cropRect: CGRect? = nil,
+        isCancelled: () -> Bool,
+        registerRequests: ([VNRequest]) -> Void
+    ) throws -> SmartRedactionScanResult {
+        if isCancelled() { return SmartRedactionScanResult(candidates: []) }
         let cgWidth = CGFloat(cgImage.width)
         let cgHeight = CGFloat(cgImage.height)
         guard cgWidth > 0, cgHeight > 0 else {
@@ -83,9 +320,15 @@ enum SmartRedactionDetector {
             activeBounds = CGRect(origin: .zero, size: targetCoordSize)
         }
 
+        if isCancelled() { return SmartRedactionScanResult(candidates: []) }
         let targetWidth = targetImage.width
         let targetHeight = targetImage.height
-        let (barcodes, textObservations) = try runVisionRequests(on: targetImage)
+        let (barcodes, textObservations) = try runVisionRequests(
+            on: targetImage,
+            isCancelled: isCancelled,
+            registerRequests: registerRequests
+        )
+        if isCancelled() { return SmartRedactionScanResult(candidates: []) }
 
         func toAnnotationRect(_ normalizedBox: CGRect) -> CGRect {
             let localCG = VNImageRectForNormalizedRect(normalizedBox, targetWidth, targetHeight)
@@ -146,22 +389,41 @@ enum SmartRedactionDetector {
     }
 
     private static func runVisionRequests(
-        on cgImage: CGImage
+        on cgImage: CGImage,
+        isCancelled: () -> Bool,
+        registerRequests: ([VNRequest]) -> Void
     ) throws -> ([VNBarcodeObservation], [VNRecognizedTextObservation]) {
         do {
-            return try executeRequests(on: cgImage, cpuOnly: false)
+            return try executeRequests(
+                on: cgImage,
+                cpuOnly: false,
+                isCancelled: isCancelled,
+                registerRequests: registerRequests
+            )
         } catch {
+            if isCancelled() { return ([], []) }
             // Headless or virtualized hosts without a Metal GPU may reject default
             // Vision compute dispatch; retry once explicitly on CPU.
-            return try executeRequests(on: cgImage, cpuOnly: true)
+            return try executeRequests(
+                on: cgImage,
+                cpuOnly: true,
+                isCancelled: isCancelled,
+                registerRequests: registerRequests
+            )
         }
     }
 
     private static func executeRequests(
         on cgImage: CGImage,
-        cpuOnly: Bool
+        cpuOnly: Bool,
+        isCancelled: () -> Bool,
+        registerRequests: ([VNRequest]) -> Void
     ) throws -> ([VNBarcodeObservation], [VNRecognizedTextObservation]) {
+        if isCancelled() { return ([], []) }
         let (barcodeRequest, textRequest) = makeRequests(cpuOnly: cpuOnly)
+        registerRequests([barcodeRequest, textRequest])
+        defer { registerRequests([]) }
+        if isCancelled() { return ([], []) }
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         try handler.perform([barcodeRequest, textRequest])
         return (barcodeRequest.results ?? [], textRequest.results ?? [])

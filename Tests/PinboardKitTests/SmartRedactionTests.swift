@@ -396,4 +396,106 @@ final class SmartRedactionTests: XCTestCase {
         let emailBoxes = classified.filter { $0.category == .email }.map(\.rect)
         XCTAssertEqual(emailBoxes.count, 2, "same-category 90% partial overlap must keep both boxes so edge coverage cannot shrink")
     }
+
+    func testScanCoordinatorSkipsCancelledQueuedJobsAndCoalescesIdenticalInFlightScans() throws {
+        let imgA = try XCTUnwrap(TestImage.make(width: 40, height: 40, color: .red).cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let imgB = try XCTUnwrap(TestImage.make(width: 40, height: 40, color: .green).cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let imgC = try XCTUnwrap(TestImage.make(width: 40, height: 40, color: .blue).cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let imgD = try XCTUnwrap(TestImage.make(width: 40, height: 40, color: .yellow).cgImage(forProposedRect: nil, context: nil, hints: nil))
+
+        let firstStarted = expectation(description: "first scan entered runner")
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var executedImageIDs: [ObjectIdentifier] = []
+
+        let coordinator = SmartRedactionScanCoordinator(queueLabel: "com.pinboard.test.smart-redaction.\(UUID().uuidString)") { cgImage, _, _, isCancelled, _ in
+            let id = ObjectIdentifier(cgImage)
+            lock.lock()
+            executedImageIDs.append(id)
+            lock.unlock()
+            if id == ObjectIdentifier(imgA) {
+                firstStarted.fulfill()
+                releaseFirst.wait()
+            }
+            if isCancelled() {
+                return SmartRedactionScanResult(candidates: [])
+            }
+            return SmartRedactionScanResult(candidates: [
+                SmartRedactionCandidate(category: .qrCode, rect: CGRect(x: 2, y: 2, width: 10, height: 10))
+            ])
+        }
+
+        // 1. Start slow scan A and cancel it once running; callback must not fire.
+        var aCompleted = false
+        let handleA = coordinator.detectAsync(in: imgA) { _ in aCompleted = true }
+        wait(for: [firstStarted], timeout: 2)
+
+        // 2. While A occupies the queue, enqueue B and cancel it before A finishes.
+        var bCompleted = false
+        let handleB = coordinator.detectAsync(in: imgB) { _ in bCompleted = true }
+        handleB.cancel()
+
+        // 3. Enqueue two identical requests for C (coalesced): cancel the first waiter, keep the second.
+        let cCompleted = expectation(description: "coalesced second waiter for C receives result")
+        var cFirstWaiterCalled = false
+        let handleC1 = coordinator.detectAsync(in: imgC, imageSize: CGSize(width: 40, height: 40), cropRect: nil) { _ in
+            cFirstWaiterCalled = true
+        }
+        let handleC2 = coordinator.detectAsync(in: imgC, imageSize: CGSize(width: 40, height: 40), cropRect: nil) { result in
+            if case .success(let scan) = result, scan.candidates.count == 1 {
+                cCompleted.fulfill()
+            }
+        }
+        handleC1.cancel()
+
+        // 4. Enqueue D for another pin; it must run without B ever entering the runner.
+        let dCompleted = expectation(description: "D completes")
+        _ = coordinator.detectAsync(in: imgD) { _ in dCompleted.fulfill() }
+
+        handleA.cancel()
+        releaseFirst.signal()
+
+        wait(for: [cCompleted, dCompleted], timeout: 2)
+        XCTAssertFalse(handleC2.isCancelled)
+        XCTAssertFalse(aCompleted, "cancelled in-flight scan A must not deliver result")
+        XCTAssertFalse(bCompleted, "cancelled queued scan B must not deliver result")
+        XCTAssertFalse(cFirstWaiterCalled, "cancelled waiter of coalesced scan must not receive callback")
+
+        lock.lock()
+        let executed = executedImageIDs
+        lock.unlock()
+        XCTAssertFalse(executed.contains(ObjectIdentifier(imgB)), "cancelled queued scan B must be skipped before execution")
+        XCTAssertEqual(executed.filter { $0 == ObjectIdentifier(imgC) }.count, 1, "identical concurrent scans for C must coalesce into one execution")
+        XCTAssertEqual(executed, [ObjectIdentifier(imgA), ObjectIdentifier(imgC), ObjectIdentifier(imgD)])
+    }
+
+    func testAutoRedactPopoverDismissCancelsActiveScanHandle() throws {
+        let pin = manager.createPin(content: .image(TestImage.make(width: 200, height: 120, color: .white)))
+        let view = try XCTUnwrap(pin.contentView as? ImagePinView)
+        view.beginAnnotating()
+        let canvas = try XCTUnwrap(view.subviews.compactMap { $0 as? AnnotationCanvasView }.first)
+        let toolbar = try XCTUnwrap(view.annotationToolbar)
+        let anchor = try XCTUnwrap(toolbar.autoRedactButton)
+
+        let controller = AutoRedactPopoverController(canvas: canvas, pin: view, toolbar: toolbar)
+        var issuedHandles: [SmartRedactionScanHandle] = []
+        controller.scanStarter = { _, _, _, _ in
+            let handle = SmartRedactionScanHandle()
+            issuedHandles.append(handle)
+            return handle
+        }
+
+        controller.show(relativeTo: anchor)
+        XCTAssertEqual(issuedHandles.count, 1)
+        XCTAssertFalse(issuedHandles[0].isCancelled)
+
+        controller.dismiss()
+        XCTAssertTrue(issuedHandles[0].isCancelled, "dismissing popover must cancel active Vision scan")
+
+        controller.show(relativeTo: anchor)
+        XCTAssertEqual(issuedHandles.count, 2)
+        XCTAssertFalse(issuedHandles[1].isCancelled)
+        controller.dismiss()
+        XCTAssertTrue(issuedHandles[1].isCancelled)
+    }
 }
