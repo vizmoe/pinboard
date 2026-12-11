@@ -19,6 +19,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
     private(set) var annotationToolbar: AnnotationToolbar?
     private(set) var isAnnotating = false
     private(set) var cropGeometryState: CropGeometryState
+    private var preCropFrame: NSRect?
     private weak var observedWindow: NSWindow?
 
     var minimumPinSize: CGSize { CGSize(width: 60, height: 40) }
@@ -108,6 +109,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
             return
         }
         WindowInteraction.move(window: window, dragCursor: .closedHand, endCursor: .openHand)
+        preCropFrame = nil
         pinController?.noteFrameMoved()
     }
 
@@ -165,17 +167,31 @@ final class ImagePinView: NSView, PinContentDisplaying {
     func refreshAfterStoreChange() {
         canvas.reconcileSelection()
         updateContentsRect()
+        let previousState = cropGeometryState
+        let currentWindowFrame = window?.frame
         let transition = CropWindowGeometry.reconcile(
             currentState: cropGeometryState,
             cropRect: annotationStore.cropRect,
             pixelSize: pixelSize,
-            windowSize: window?.frame.size,
+            windowSize: currentWindowFrame?.size,
             minimumPinSize: minimumPinSize,
             maximumPinSize: window.map { PinGeometry.maxPinSize(on: $0.screen) }
         )
         cropGeometryState = transition.nextState
+        if case .uncropped = previousState, case .cropped = transition.nextState {
+            preCropFrame = currentWindowFrame
+        }
         if let targetSize = transition.targetWindowSize {
-            resize(to: targetSize)
+            if annotationStore.cropRect == nil,
+               case .cropped(_, _, let cropped) = previousState,
+               currentWindowFrame?.size == cropped,
+               let savedFrame = preCropFrame {
+                preCropFrame = nil
+                applyFrame(savedFrame)
+            } else {
+                if annotationStore.cropRect == nil { preCropFrame = nil }
+                resize(to: targetSize)
+            }
         }
         canvas.needsDisplay = true
         annotationToolbar?.syncSelection()
@@ -200,17 +216,6 @@ final class ImagePinView: NSView, PinContentDisplaying {
         layer.contentsRect = rect
     }
 
-    func applyCrop(displayScale: (x: CGFloat, y: CGFloat)) {
-        updateContentsRect()
-        let size = CropWindowGeometry.croppedWindowSize(
-            for: sourceRect.size,
-            displayScale: displayScale,
-            minimumPinSize: minimumPinSize,
-            maximumPinSize: window.map { PinGeometry.maxPinSize(on: $0.screen) }
-        )
-        resize(to: size)
-    }
-
     // MARK: - PinContentDisplaying
 
     func menuPreview(fitting maxSize: CGSize) -> NSImage? {
@@ -225,14 +230,12 @@ final class ImagePinView: NSView, PinContentDisplaying {
     }
 
     func idealSize(fitting maxSize: CGSize) -> CGSize {
-        var size = naturalPointSize
-        let scale = min(maxSize.width / size.width, maxSize.height / size.height, 1)
-        size = CGSize(width: size.width * scale, height: size.height * scale)
-        if size.width < minimumPinSize.width || size.height < minimumPinSize.height {
-            let up = max(minimumPinSize.width / size.width, minimumPinSize.height / size.height)
-            size = CGSize(width: size.width * up, height: size.height * up)
-        }
-        return CGSize(width: size.width.rounded(), height: size.height.rounded())
+        CropWindowGeometry.croppedWindowSize(
+            for: naturalPointSize,
+            displayScale: (x: 1, y: 1),
+            minimumPinSize: minimumPinSize,
+            maximumPinSize: maxSize
+        )
     }
 
     var naturalPointSize: CGSize {
@@ -331,6 +334,13 @@ final class ImagePinView: NSView, PinContentDisplaying {
         var frame = window.frame
         frame.origin.y += frame.height - size.height
         frame.size = size
+        let visible = PinGeometry.visibleFrame(for: window.screen)
+        frame = ScreenGeometry.clampedFrame(frame, in: visible, margin: 0)
+        applyFrame(frame)
+    }
+
+    private func applyFrame(_ frame: NSRect) {
+        guard let window else { return }
         window.setFrame(frame, display: true)
         window.invalidateShadow()
         pinController?.syncBaseSizeToCurrentFrame()
@@ -370,6 +380,7 @@ final class ImagePinView: NSView, PinContentDisplaying {
         do {
             data = try exportPNGData()
         } catch {
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Could Not Save Image"
             alert.informativeText = error.localizedDescription

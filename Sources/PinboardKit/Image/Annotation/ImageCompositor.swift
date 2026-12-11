@@ -55,7 +55,25 @@ enum ImageCompositor {
         )
     }
 
+    static let maxOutputDimension: CGFloat = 32_768
+    static let maxOutputPixelCount: Int64 = 100_000_000
     static var backend: RenderBackend = .live
+
+    private static func validatedPixelDimensions(for source: CGRect) throws -> (width: Int, height: Int) {
+        guard source.minX.isFinite, source.minY.isFinite,
+              source.width.isFinite, source.height.isFinite,
+              source.width >= 1, source.height >= 1,
+              source.width <= maxOutputDimension, source.height <= maxOutputDimension else {
+            throw CompositingError.invalidSourceRect
+        }
+        let pixelsWide = Int(source.width.rounded())
+        let pixelsHigh = Int(source.height.rounded())
+        guard pixelsWide >= 1, pixelsHigh >= 1,
+              Int64(pixelsWide) * Int64(pixelsHigh) <= maxOutputPixelCount else {
+            throw CompositingError.invalidSourceRect
+        }
+        return (pixelsWide, pixelsHigh)
+    }
 
     static func renderFullImage(
         baseImage: NSImage,
@@ -69,11 +87,7 @@ enum ImageCompositor {
         let pixelSize = baseImage.pixelSize
         let source = cropRect ?? CGRect(origin: .zero, size: pixelSize)
         guard let baseCGImage else { throw CompositingError.missingBaseImage }
-        let pixelsWide = Int(source.width.rounded())
-        let pixelsHigh = Int(source.height.rounded())
-        guard source.width >= 1, source.height >= 1, pixelsWide >= 1, pixelsHigh >= 1 else {
-            throw CompositingError.invalidSourceRect
-        }
+        let (pixelsWide, pixelsHigh) = try validatedPixelDimensions(for: source)
         guard let rep = activeBackend.makeBitmap(pixelsWide, pixelsHigh) else {
             throw CompositingError.bitmapAllocationFailed
         }
@@ -106,8 +120,16 @@ enum ImageCompositor {
         let activeBackend = backend ?? Self.backend
         let source = cropRect ?? CGRect(origin: .zero, size: pixelSize)
         guard let baseCGImage else { throw CompositingError.missingBaseImage }
-        guard source.width > 0, source.height > 0 else { throw CompositingError.invalidSourceRect }
-        guard maxSize.width > 0, maxSize.height > 0 else { throw CompositingError.invalidPreviewSize }
+        guard source.minX.isFinite, source.minY.isFinite,
+              source.width.isFinite, source.height.isFinite,
+              source.width > 0, source.height > 0,
+              source.width <= maxOutputDimension, source.height <= maxOutputDimension else {
+            throw CompositingError.invalidSourceRect
+        }
+        guard maxSize.width.isFinite, maxSize.height.isFinite,
+              maxSize.width > 0, maxSize.height > 0 else {
+            throw CompositingError.invalidPreviewSize
+        }
         let scale = min(maxSize.width / source.width, maxSize.height / source.height, 1)
         let size = CGSize(width: max(source.width * scale, 1), height: max(source.height * scale, 1))
         guard let preview = activeBackend.makePreview(size, { context, rect in

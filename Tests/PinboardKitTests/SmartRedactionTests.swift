@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreText
+import Vision
 import XCTest
 @testable import PinboardKit
 
@@ -497,5 +498,93 @@ final class SmartRedactionTests: XCTestCase {
         XCTAssertFalse(issuedHandles[1].isCancelled)
         controller.dismiss()
         XCTAssertTrue(issuedHandles[1].isCancelled)
+    }
+
+    func testScanCoordinatorCancelsRegisteredVNRequestsAndSuppressesCallbackAfterHandleDrop() throws {
+        final class SpyBarcodeRequest: VNDetectBarcodesRequest {
+            let cancelLock = NSLock()
+            var cancelCount = 0
+            override func cancel() {
+                cancelLock.lock()
+                cancelCount += 1
+                cancelLock.unlock()
+                super.cancel()
+            }
+        }
+
+        let img = try XCTUnwrap(TestImage.make(width: 40, height: 40, color: .orange).cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let registered = expectation(description: "requests registered")
+        let allowFinish = DispatchSemaphore(value: 0)
+        let spy = SpyBarcodeRequest()
+
+        let coordinator = SmartRedactionScanCoordinator(queueLabel: "com.pinboard.test.cancel.\(UUID().uuidString)") { _, _, _, _, registerRequests in
+            registerRequests([spy])
+            registered.fulfill()
+            allowFinish.wait()
+            return SmartRedactionScanResult(candidates: [
+                SmartRedactionCandidate(category: .qrCode, rect: CGRect(x: 1, y: 1, width: 10, height: 10))
+            ])
+        }
+
+        // 1. Verify active VNRequest.cancel() is invoked when the last waiter cancels.
+        var firstCalled = false
+        let handle1 = coordinator.detectAsync(in: img) { _ in firstCalled = true }
+        wait(for: [registered], timeout: 2)
+        handle1.cancel()
+        allowFinish.signal()
+
+        spy.cancelLock.lock()
+        let cancelledTimes = spy.cancelCount
+        spy.cancelLock.unlock()
+        XCTAssertEqual(cancelledTimes, 1, "cancelling the last waiter must cancel registered VNRequests")
+
+        let settled = expectation(description: "drain main queue")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        XCTAssertFalse(firstCalled)
+
+        // 2. Deterministically hit the post-unlock / pre-main-dispatch window:
+        //    runner finishes and enqueues main callback while main thread is still blocked,
+        //    then main thread cancels and drops handle before yielding to main queue.
+        let runnerFinished = DispatchSemaphore(value: 0)
+        let coordinator2 = SmartRedactionScanCoordinator(queueLabel: "com.pinboard.test.drop.\(UUID().uuidString)") { _, _, _, _, _ in
+            defer { runnerFinished.signal() }
+            return SmartRedactionScanResult(candidates: [
+                SmartRedactionCandidate(category: .qrCode, rect: CGRect(x: 1, y: 1, width: 10, height: 10))
+            ])
+        }
+
+        var droppedWaiterCalled = false
+        var handleToDrop: SmartRedactionScanHandle? = coordinator2.detectAsync(in: img) { _ in
+            droppedWaiterCalled = true
+        }
+        XCTAssertEqual(runnerFinished.wait(timeout: .now() + 2), .success)
+        // Give coordinator2's background queue a moment to finish unlocking and enqueue DispatchQueue.main.async
+        Thread.sleep(forTimeInterval: 0.05)
+        handleToDrop?.cancel()
+        handleToDrop = nil
+
+        let drainDrop = expectation(description: "drain dropped-handle callback")
+        DispatchQueue.main.async { drainDrop.fulfill() }
+        wait(for: [drainDrop], timeout: 2)
+        XCTAssertFalse(droppedWaiterCalled, "cancelling and dropping handle before main callback executes must never fire completion")
+
+        // 3. Verify popoverDidClose cancels the active scan handle.
+        let pin = manager.createPin(content: .image(TestImage.make(width: 200, height: 120, color: .white)))
+        let view = try XCTUnwrap(pin.contentView as? ImagePinView)
+        view.beginAnnotating()
+        let canvas = try XCTUnwrap(view.subviews.compactMap { $0 as? AnnotationCanvasView }.first)
+        let toolbar = try XCTUnwrap(view.annotationToolbar)
+        let controller = AutoRedactPopoverController(canvas: canvas, pin: view, toolbar: toolbar)
+        var handleFromPopover: SmartRedactionScanHandle?
+        controller.scanStarter = { _, _, _, _ in
+            let handle = SmartRedactionScanHandle()
+            handleFromPopover = handle
+            return handle
+        }
+        controller.show(relativeTo: toolbar.autoRedactButton)
+        XCTAssertFalse(try XCTUnwrap(handleFromPopover).isCancelled)
+        controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        XCTAssertTrue(try XCTUnwrap(handleFromPopover).isCancelled, "popoverDidClose must cancel active scan")
     }
 }
