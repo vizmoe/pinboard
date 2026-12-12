@@ -182,11 +182,6 @@ final class PinWindowManager {
         notifyChange()
     }
 
-    func remove(_ controller: PinWindowController) {
-        _ = historyCoordinator.finishClosing(controller)
-        finishRemoving(controller)
-    }
-
     // MARK: - Bulk visibility & lookup
 
     func showAll() {

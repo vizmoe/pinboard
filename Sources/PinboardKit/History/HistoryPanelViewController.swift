@@ -216,7 +216,8 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         tableView.deselectAll(nil)
 
         let hasAnyRecords = !(model?.records.isEmpty ?? true)
-        if isConfirmingClear && !hasAnyRecords { viewState = .list }
+        let hasClearable = model?.hasClearableHistory ?? false
+        if isConfirmingClear && !hasClearable { viewState = .list }
         let detail = isConfirmingClear ? nil : model?.record(for: model?.selection)
         let showingDetail = detail != nil
         let showingList = !showingDetail
@@ -245,9 +246,9 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         toolbar.showsBottomSeparator = true
         toolbar.pinCount = model?.manager.count ?? 0
         toolbar.refreshShortcutHint()
-        clearButton.isEnabled = hasAnyRecords
+        clearButton.isEnabled = hasClearable
 
-        let showsFooter = configureFooter(hasAnyRecords: hasAnyRecords)
+        let showsFooter = configureFooter(hasAnyRecords: hasAnyRecords, hasClearable: hasClearable)
         footer.isHidden = !showsFooter
 
         searchField.isHidden = !showingList || !hasAnyRecords
@@ -290,7 +291,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func configureFooter(hasAnyRecords: Bool) -> Bool {
+    private func configureFooter(hasAnyRecords: Bool, hasClearable: Bool) -> Bool {
         switch viewState {
         case .confirmingClear:
             footer.isDangerConfirmation = true
@@ -306,6 +307,12 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
             footer.isDangerConfirmation = false
             if hasAnyRecords && !records.isEmpty {
                 footer.setStatus("\(records.count) \(records.count == 1 ? "item" : "items")")
+                footer.setActions([clearButton])
+                return true
+            }
+            if hasClearable {
+                let corrupt = model?.corruptRecordCount ?? 0
+                footer.setStatus(corrupt == 1 ? "1 unreadable item" : "\(corrupt) unreadable items")
                 footer.setActions([clearButton])
                 return true
             }
@@ -460,7 +467,7 @@ final class HistoryPanelViewController: NSViewController, NSTableViewDataSource,
 
     @objc private func back() { model?.selection = nil; viewState = .list; reloadHistory(); focusSearch() }
     @objc func requestClear() {
-        guard !(model?.records.isEmpty ?? true) else { return }
+        guard model?.hasClearableHistory == true else { return }
         model?.selection = nil
         clearHoverState()
         viewState = .confirmingClear

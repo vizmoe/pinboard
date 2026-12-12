@@ -322,4 +322,36 @@ final class HistoryPanelTests: XCTestCase {
         XCTAssertEqual(copyErrors, 1)
         XCTAssertEqual(pasteboard.string(forType: .string), "keep-history-clipboard")
     }
+
+    func testHistoryPanelExposesClearWhenOnlyCorruptDirectoriesRemainAndDetailClearsStaleImage() throws {
+        // 1. Detail view clears stale imageView.image on showUnreadable().
+        let detailView = HistoryDetailView(frame: NSRect(x: 0, y: 0, width: 320, height: 220))
+        let okState = PinContentState(content: .image(TestImage.make(width: 80, height: 60, color: .systemTeal)))
+        XCTAssertTrue(detailView.display(state: okState, model: model, cardWidth: 300))
+        XCTAssertNotNil(detailView.imageView.image)
+        detailView.showUnreadable()
+        XCTAssertNil(detailView.imageView.image, "showUnreadable() must release previous image")
+
+        // 2. When only corrupt directories remain, History panel still exposes Clear History and purges disk payload.
+        let corruptID = try store.upsert(content: .image(TestImage.make(width: 40, height: 40, color: .systemPink)))
+        let corruptDir = directory.appendingPathComponent(corruptID.uuidString)
+        try Data("bad".utf8).write(to: corruptDir.appendingPathComponent("record.json"))
+
+        let reloaded = HistoryStore(directory: directory)
+        XCTAssertTrue(reloaded.records.isEmpty)
+        XCTAssertEqual(reloaded.corruptRecords.map(\.id), [corruptID])
+
+        let corruptModel = HistoryViewModel(store: reloaded, manager: manager, pasteboard: pasteboard)
+        let panel = HistoryPanelViewController(model: corruptModel)
+        _ = panel.view
+        panel.reloadHistory()
+
+        panel.requestClear()
+        XCTAssertEqual(panel.viewState, .confirmingClear,
+                       "History panel must allow clearing when only corrupt records exist")
+        corruptModel.clearAll()
+        panel.reloadHistory()
+        XCTAssertTrue(reloaded.corruptRecords.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptDir.path))
+    }
 }

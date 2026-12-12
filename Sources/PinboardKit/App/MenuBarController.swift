@@ -98,7 +98,7 @@ final class MenuBarController: NSObject {
         activePage = .history
         pinsViewController.clearHoverState()
         manager.flushAllHistorySyncs()
-        manager.pruneHistoryIfDue()
+        manager.pruneHistoryIfDue(force: true)
         if historyViewController == nil || historyViewController?.model?.store !== manager.historyStore {
             let model = manager.historyStore.map {
                 HistoryViewModel(store: $0, manager: manager, pasteboard: historyPasteboard)

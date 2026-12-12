@@ -96,6 +96,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         for pin: PinWindowController,
         error: Error
     ) -> PinWindowManager.SaveFailureResolution {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Couldn't Save Pin to History"
@@ -113,6 +114,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func presentTerminateSaveFailureAlert(
         _ failures: [(controller: PinWindowController, error: Error)]
     ) -> PinWindowManager.SaveFailureResolution {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Couldn't Save \(failures.count) \(failures.count == 1 ? "Pin" : "Pins") to History"

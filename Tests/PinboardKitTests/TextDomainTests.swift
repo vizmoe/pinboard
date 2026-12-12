@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import PinboardKit
 
@@ -385,5 +387,192 @@ final class TextDomainTests: XCTestCase {
         realResolver.resolve(host: realHost)
         wait(for: [installed], timeout: 2)
         XCTAssertNotNil(realAttachment.image)
+    }
+
+    private func makeMultiFrameTIFF(frames: [(width: Int, height: Int)]) throws -> Data {
+        let data = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data,
+            UTType.tiff.identifier as CFString,
+            frames.count,
+            nil
+        ))
+        for frame in frames {
+            let img = TestImage.make(width: frame.width, height: frame.height, color: .systemBlue)
+            let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            CGImageDestinationAddImage(dest, cg, nil)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return data as Data
+    }
+
+    func testDecodeImageEnforcesMaxFrameCountCumulativePixelsAndSubsequentFrameDimensions() throws {
+        // 1. Frame count exceeding maxFrameCount is rejected.
+        let fiveFrames = try makeMultiFrameTIFF(frames: Array(repeating: (10, 10), count: 5))
+        let frameCap = DeferredImages.DecodeLimits(
+            maxBytes: 10 * 1024 * 1024,
+            maxPixelDimension: 1000,
+            maxPixelCount: 1_000_000,
+            maxFrameCount: 3
+        )
+        XCTAssertNil(DeferredImages.decodeImage(fiveFrames, maxDisplayPixelDimension: 400, limits: frameCap))
+
+        // 2. Cumulative pixels across frames exceeding maxPixelCount is rejected even if frame 0 is small.
+        let cumulativeTIFF = try makeMultiFrameTIFF(frames: [(60, 60), (60, 60), (60, 60)]) // 3 * 3600 = 10_800 px
+        let pixelCap = DeferredImages.DecodeLimits(
+            maxBytes: 10 * 1024 * 1024,
+            maxPixelDimension: 1000,
+            maxPixelCount: 8_000,
+            maxFrameCount: 10
+        )
+        XCTAssertNil(
+            DeferredImages.decodeImage(cumulativeTIFF, maxDisplayPixelDimension: 400, limits: pixelCap),
+            "cumulative pixel budget across all frames must be enforced"
+        )
+
+        // 3. Subsequent frame exceeding maxPixelDimension is rejected even when frame 0 is tiny.
+        let mixedTIFF = try makeMultiFrameTIFF(frames: [(10, 10), (200, 20)])
+        let dimCap = DeferredImages.DecodeLimits(
+            maxBytes: 10 * 1024 * 1024,
+            maxPixelDimension: 100,
+            maxPixelCount: 1_000_000,
+            maxFrameCount: 10
+        )
+        XCTAssertNil(
+            DeferredImages.decodeImage(mixedTIFF, maxDisplayPixelDimension: 400, limits: dimCap),
+            "oversized frame 1 must not bypass preflight behind a small frame 0"
+        )
+
+        // 4. Multi-frame within all limits decodes cleanly.
+        let okLimits = DeferredImages.DecodeLimits(
+            maxBytes: 10 * 1024 * 1024,
+            maxPixelDimension: 1000,
+            maxPixelCount: 1_000_000,
+            maxFrameCount: 10
+        )
+        XCTAssertNotNil(DeferredImages.decodeImage(mixedTIFF, maxDisplayPixelDimension: 400, limits: okLimits))
+    }
+
+    func testRestorePersistedMetadataHandlesDuplicateAndNegativeIndicesSafely() {
+        let attachment = NSTextAttachment()
+        let attributed = NSAttributedString(string: "\u{FFFC}", attributes: [.attachment: attachment])
+        let duplicateMetadata = [
+            DeferredImages.PersistedMetadata(attachmentIndex: 0, source: "https://example.com/first.png", alt: "First"),
+            DeferredImages.PersistedMetadata(attachmentIndex: 0, source: "https://example.com/dup.png", alt: "Dup"),
+            DeferredImages.PersistedMetadata(attachmentIndex: -1, source: "https://example.com/bad.png", alt: nil)
+        ]
+        let restored = DeferredImages.restorePersistedMetadata(duplicateMetadata, into: attributed)
+        let source = restored.attribute(DeferredImages.sourceAttribute, at: 0, effectiveRange: nil) as? String
+        XCTAssertEqual(source, "https://example.com/first.png")
+    }
+
+    func testLocalFileDecodingRunsOffMainThreadAndEditingDedupesPendingDataURIs() throws {
+        let png = try XCTUnwrap(HTMLImageSourceTests.makePNG(width: 24, height: 24, color: .systemGreen))
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("off-main.png")
+        try png.write(to: fileURL)
+
+        let decodedOffMain = expectation(description: "decoder executed on background thread")
+        var ranOffMain = false
+        var completedOnMain = false
+        _ = LocalImageFileLoader.shared.loadDecodedFile(
+            at: fileURL,
+            maxDisplayPixelDimension: 200,
+            limits: .default,
+            decoder: { data, maxDim, limits in
+                ranOffMain = !Thread.isMainThread
+                return DeferredImages.decodeImage(data, maxDisplayPixelDimension: maxDim, limits: limits)
+            },
+            completion: { image in
+                completedOnMain = Thread.isMainThread
+                XCTAssertNotNil(image)
+                decodedOffMain.fulfill()
+            }
+        )
+        wait(for: [decodedOffMain], timeout: 2)
+        XCTAssertTrue(ranOffMain, "local image file decoding must run off the main thread")
+        XCTAssertTrue(completedOnMain, "completion must still deliver on the main thread")
+
+        // Repeated resolve() while editing must not repeatedly decode the same pending data URI.
+        final class EditingHost: DeferredImageHost {
+            let storage: NSTextStorage
+            var deferring = true
+            var installs = 0
+            init(storage: NSTextStorage) { self.storage = storage }
+            var textStorageForDeferredImages: NSTextStorage? { storage }
+            var wrapWidthForDeferredImages: CGFloat { 300 }
+            var shouldDeferImageMutation: Bool { deferring }
+            func deferredImageDidInstall(in range: NSRange) { installs += 1 }
+            func deferredImageDidFallbackToAltText() {}
+        }
+
+        let attachment = NSTextAttachment()
+        let dataSource = "data:image/png;base64,\(png.base64EncodedString())"
+        let storage = NSTextStorage(attributedString: NSAttributedString(
+            string: "\u{FFFC}",
+            attributes: [.attachment: attachment, DeferredImages.sourceAttribute: dataSource]
+        ))
+        let host = EditingHost(storage: storage)
+        let resolver = DeferredImageResolver()
+        var decodeCalls = 0
+        resolver.imageDecoder = { data, maxDim, limits in
+            decodeCalls += 1
+            return DeferredImages.decodeImage(data, maxDisplayPixelDimension: maxDim, limits: limits)
+        }
+
+        resolver.resolve(host: host)
+        resolver.resolve(host: host)
+        resolver.resolve(host: host)
+        XCTAssertEqual(decodeCalls, 1, "already-queued pending data URI must not be re-decoded on repeated resolve() during editing")
+        XCTAssertEqual(host.installs, 0)
+
+        host.deferring = false
+        resolver.flushPending(host: host)
+        XCTAssertEqual(host.installs, 1)
+        XCTAssertNotNil(attachment.image)
+    }
+
+    func testRemoteImageDecodingRunsOffMainThreadForProductionLoader() throws {
+        let png = try XCTUnwrap(HTMLImageSourceTests.makePNG(width: 24, height: 24, color: .systemBlue))
+        let loader = RemoteImageLoader { _, _ in png }
+        let attachment = NSTextAttachment()
+        let storage = NSTextStorage(attributedString: NSAttributedString(
+            string: "\u{FFFC}",
+            attributes: [.attachment: attachment, DeferredImages.sourceAttribute: "https://example.com/remote.png"]
+        ))
+        final class AsyncHost: DeferredImageHost {
+            let storage: NSTextStorage
+            let onInstall: () -> Void
+            init(storage: NSTextStorage, onInstall: @escaping () -> Void) {
+                self.storage = storage
+                self.onInstall = onInstall
+            }
+            var textStorageForDeferredImages: NSTextStorage? { storage }
+            var wrapWidthForDeferredImages: CGFloat { 300 }
+            var shouldDeferImageMutation: Bool { false }
+            func deferredImageDidInstall(in range: NSRange) { onInstall() }
+            func deferredImageDidFallbackToAltText() {}
+        }
+
+        let installed = expectation(description: "remote image decoded and installed")
+        var ranOffMain = false
+        var installedOnMain = false
+        let host = AsyncHost(storage: storage) {
+            installedOnMain = Thread.isMainThread
+            installed.fulfill()
+        }
+        let resolver = DeferredImageResolver()
+        resolver.imageLoader = loader
+        resolver.imageDecoder = { data, maxDim, limits in
+            ranOffMain = !Thread.isMainThread
+            return DeferredImages.decodeImage(data, maxDisplayPixelDimension: maxDim, limits: limits)
+        }
+        resolver.resolve(host: host)
+        wait(for: [installed], timeout: 2)
+        XCTAssertTrue(ranOffMain, "production RemoteImageLoader decoding must run off the main thread")
+        XCTAssertTrue(installedOnMain, "attachment installation must run on the main thread")
+        XCTAssertNotNil(attachment.image)
     }
 }

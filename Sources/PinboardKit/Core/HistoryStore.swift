@@ -139,9 +139,16 @@ final class HistoryStore {
             guard var text = PinPayloadCodec.decodeText(rtfd: rtfd, rtf: rtf, plainText: record.text) else {
                 return nil
             }
-            if let deferredData = try? Data(contentsOf: dir.appendingPathComponent("deferred-images.json")),
-               let metadata = try? decoder.decode([DeferredImages.PersistedMetadata].self, from: deferredData) {
-                text = DeferredImages.restorePersistedMetadata(metadata, into: text)
+            let deferredURL = dir.appendingPathComponent("deferred-images.json")
+            if FileManager.default.fileExists(atPath: deferredURL.path) {
+                do {
+                    let deferredData = try Data(contentsOf: deferredURL)
+                    let metadata = try decoder.decode([DeferredImages.PersistedMetadata].self, from: deferredData)
+                    text = DeferredImages.restorePersistedMetadata(metadata, into: text)
+                } catch {
+                    NSLog("Pinboard deferred image metadata could not be read: %@", error.localizedDescription)
+                    if reportError { onReadError?(error) }
+                }
             }
             return PinContentState(content: .text(text), textMode: mode)
         case .image:
@@ -184,6 +191,7 @@ final class HistoryStore {
         textMode: TextContentMode? = nil,
         reuseExistingBaseImage: Bool = false
     ) throws -> UUID {
+        let token = advanceWriteToken(for: id)
         let (record, payload) = try prepareWrite(
             id: id,
             content: content,
@@ -191,7 +199,6 @@ final class HistoryStore {
             textMode: textMode,
             reuseExistingBaseImage: reuseExistingBaseImage
         )
-        let token = advanceWriteToken(for: id)
         let imageEncoder = encodeImage
         let baseDirectory = directory
         try ioQueue.sync {
@@ -392,9 +399,9 @@ final class HistoryStore {
         let baseDirectory = directory
         ioQueue.sync {
             let fileManager = FileManager.default
-            var orphanTargets: [UUID] = []
+            var orphanTargets: [HistoryStoreIO.OrphanDirectory] = []
             if let liveIDs = orphanLiveIDs {
-                orphanTargets = HistoryStoreIO.orphanRecordDirectoryIDs(
+                orphanTargets = HistoryStoreIO.orphanRecordDirectories(
                     in: baseDirectory,
                     knownValidIDs: knownValidIDs,
                     trackedCorruptIDs: trackedCorruptIDs,
@@ -403,14 +410,23 @@ final class HistoryStore {
                 )
             }
 
-            let validSet = Set(validTargets)
-            for id in validTargets + orphanTargets {
+            for id in validTargets {
                 let targetDir = baseDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
                 do {
                     try fileManager.removeItem(at: targetDir)
-                    if validSet.contains(id) { removedValid.insert(id) } else { removedOrphans.insert(id) }
+                    removedValid.insert(id)
                 } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                    if validSet.contains(id) { removedValid.insert(id) } else { removedOrphans.insert(id) }
+                    removedValid.insert(id)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            for orphan in orphanTargets {
+                do {
+                    try fileManager.removeItem(at: orphan.url)
+                    removedOrphans.insert(orphan.id)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    removedOrphans.insert(orphan.id)
                 } catch {
                     if firstError == nil { firstError = error }
                 }

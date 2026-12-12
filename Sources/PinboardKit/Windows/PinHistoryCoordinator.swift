@@ -9,6 +9,7 @@ final class PinHistoryCoordinator {
             oldValue?.cancelAllPendingWrites()
             cancelAllPendingWrites()
             persistedBaseImageIDs.removeAll()
+            lastPrune = .distantPast
             historyStore?.onReadError = { [weak self] error in self?.onHistoryError?(error) }
             adoptRecordlessPins()
         }
@@ -119,7 +120,7 @@ final class PinHistoryCoordinator {
         stopRetentionTimer()
         let cadence = max(0.01, interval ?? pruneInterval)
         let timer = Timer(timeInterval: cadence, repeats: true) { [weak self] _ in
-            self?.pruneIfDue()
+            self?.pruneIfDue(force: true)
         }
         RunLoop.main.add(timer, forMode: .common)
         retentionTimer = timer
@@ -131,7 +132,7 @@ final class PinHistoryCoordinator {
     }
 
     func handleSystemWake() {
-        pruneIfDue()
+        pruneIfDue(force: true)
     }
 
     func didRemovePin(recordID: UUID?) {

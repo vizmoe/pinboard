@@ -15,6 +15,87 @@ protocol LocalImageFetching: AnyObject {
         maxBytes: Int,
         completion: @escaping (Data?) -> Void
     ) -> DeferredImageLoadCancellable
+
+    @discardableResult
+    func loadDecodedFile(
+        at url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable
+
+    @discardableResult
+    func decodeDataURIAsync(
+        _ source: String,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable
+}
+
+extension LocalImageFetching {
+    @discardableResult
+    func loadDecodedFile(
+        at url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        loadFile(at: url, maxBytes: limits.maxBytes) { data in
+            guard let data else { completion(nil); return }
+            completion(decoder(data, maxDisplayPixelDimension, limits))
+        }
+    }
+
+    @discardableResult
+    func decodeDataURIAsync(
+        _ source: String,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        let data = DeferredImages.dataURI(source, maxBytes: limits.maxBytes)
+        let image = data.flatMap { decoder($0, maxDisplayPixelDimension, limits) }
+        completion(image)
+        return NoOpDeferredImageLoadHandle()
+    }
+}
+
+final class NoOpDeferredImageLoadHandle: DeferredImageLoadCancellable {
+    func cancel() {}
+}
+
+final class DeferredOperationHandle: DeferredImageLoadCancellable {
+    private weak var operation: BlockOperation?
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        let flag = cancelled
+        lock.unlock()
+        return flag
+    }
+
+    func attach(_ operation: BlockOperation) {
+        lock.lock()
+        self.operation = operation
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel { operation.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let op = operation
+        lock.unlock()
+        op?.cancel()
+    }
 }
 
 /// An image whose pixels have to be resolved after the text around it exists.
@@ -169,22 +250,32 @@ enum DeferredImages {
         let frameCount = CGImageSourceGetCount(source)
         guard frameCount > 0, frameCount <= limits.maxFrameCount else { return nil }
 
-        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let widthNumber = props[kCGImagePropertyPixelWidth] as? NSNumber,
-              let heightNumber = props[kCGImagePropertyPixelHeight] as? NSNumber else {
-            return nil
-        }
-        let pixelWidth = widthNumber.intValue
-        let pixelHeight = heightNumber.intValue
-        guard pixelWidth > 0, pixelHeight > 0,
-              pixelWidth <= limits.maxPixelDimension,
-              pixelHeight <= limits.maxPixelDimension,
-              Int64(pixelWidth) * Int64(pixelHeight) <= limits.maxPixelCount else {
-            return nil
+        var maxFrameDimension = 0
+        var totalPixels: Int64 = 0
+        for index in 0..<frameCount {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  let widthNumber = props[kCGImagePropertyPixelWidth] as? NSNumber,
+                  let heightNumber = props[kCGImagePropertyPixelHeight] as? NSNumber else {
+                return nil
+            }
+            let pixelWidth = widthNumber.intValue
+            let pixelHeight = heightNumber.intValue
+            guard pixelWidth > 0, pixelHeight > 0,
+                  pixelWidth <= limits.maxPixelDimension,
+                  pixelHeight <= limits.maxPixelDimension else {
+                return nil
+            }
+            let framePixels = Int64(pixelWidth) * Int64(pixelHeight)
+            let (nextTotal, overflow) = totalPixels.addingReportingOverflow(framePixels)
+            guard !overflow, nextTotal <= limits.maxPixelCount else {
+                return nil
+            }
+            totalPixels = nextTotal
+            maxFrameDimension = max(maxFrameDimension, max(pixelWidth, pixelHeight))
         }
 
         let targetMaxPixel = max(64, Int(ceil(maxDisplayPixelDimension)))
-        if max(pixelWidth, pixelHeight) > targetMaxPixel {
+        if maxFrameDimension > targetMaxPixel {
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
@@ -236,7 +327,13 @@ enum DeferredImages {
         into attributed: NSAttributedString
     ) -> NSAttributedString {
         guard !metadata.isEmpty, attributed.length > 0 else { return attributed }
-        let byIndex = Dictionary(uniqueKeysWithValues: metadata.map { ($0.attachmentIndex, $0) })
+        var byIndex: [Int: PersistedMetadata] = [:]
+        for entry in metadata where entry.attachmentIndex >= 0 {
+            if byIndex[entry.attachmentIndex] == nil {
+                byIndex[entry.attachmentIndex] = entry
+            }
+        }
+        guard !byIndex.isEmpty else { return attributed }
         let mutable = NSMutableAttributedString(attributedString: attributed)
         var attachmentIndex = 0
         mutable.enumerateAttribute(
@@ -266,35 +363,6 @@ enum DeferredImages {
 final class LocalImageFileLoader: LocalImageFetching {
     static let shared = LocalImageFileLoader()
 
-    private final class Handle: DeferredImageLoadCancellable {
-        private weak var operation: BlockOperation?
-        private let lock = NSLock()
-        private var cancelled = false
-
-        var isCancelled: Bool {
-            lock.lock()
-            let flag = cancelled
-            lock.unlock()
-            return flag
-        }
-
-        func attach(_ operation: BlockOperation) {
-            lock.lock()
-            self.operation = operation
-            let shouldCancel = cancelled
-            lock.unlock()
-            if shouldCancel { operation.cancel() }
-        }
-
-        func cancel() {
-            lock.lock()
-            cancelled = true
-            let op = operation
-            lock.unlock()
-            op?.cancel()
-        }
-    }
-
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "Pinboard local image reads"
@@ -309,7 +377,7 @@ final class LocalImageFileLoader: LocalImageFetching {
         maxBytes: Int,
         completion: @escaping (Data?) -> Void
     ) -> DeferredImageLoadCancellable {
-        let handle = Handle()
+        let handle = DeferredOperationHandle()
         let operation = BlockOperation {
             guard !handle.isCancelled else { return }
             let data = DeferredImages.readBoundedFile(at: url, maxBytes: maxBytes) {
@@ -319,6 +387,58 @@ final class LocalImageFileLoader: LocalImageFetching {
             DispatchQueue.main.async {
                 guard !handle.isCancelled else { return }
                 completion(data)
+            }
+        }
+        handle.attach(operation)
+        queue.addOperation(operation)
+        return handle
+    }
+
+    @discardableResult
+    func loadDecodedFile(
+        at url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        let handle = DeferredOperationHandle()
+        let operation = BlockOperation {
+            guard !handle.isCancelled else { return }
+            let data = DeferredImages.readBoundedFile(at: url, maxBytes: limits.maxBytes) {
+                handle.isCancelled
+            }
+            guard !handle.isCancelled else { return }
+            let decoded = data.flatMap { decoder($0, maxDisplayPixelDimension, limits) }
+            guard !handle.isCancelled else { return }
+            DispatchQueue.main.async {
+                guard !handle.isCancelled else { return }
+                completion(decoded)
+            }
+        }
+        handle.attach(operation)
+        queue.addOperation(operation)
+        return handle
+    }
+
+    @discardableResult
+    func decodeDataURIAsync(
+        _ source: String,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        let handle = DeferredOperationHandle()
+        let operation = BlockOperation {
+            guard !handle.isCancelled else { return }
+            let data = DeferredImages.dataURI(source, maxBytes: limits.maxBytes)
+            guard !handle.isCancelled else { return }
+            let decoded = data.flatMap { decoder($0, maxDisplayPixelDimension, limits) }
+            guard !handle.isCancelled else { return }
+            DispatchQueue.main.async {
+                guard !handle.isCancelled else { return }
+                completion(decoded)
             }
         }
         handle.attach(operation)

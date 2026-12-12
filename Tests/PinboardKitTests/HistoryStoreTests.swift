@@ -290,4 +290,28 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.corruptRecords.map(\.id), [corrupt])
         XCTAssertTrue(FileManager.default.fileExists(atPath: corruptDir.path))
     }
+
+    func testCorruptDeferredImagesSidecarReportsReadErrorAndExternallyRemovedCorruptDirClears() throws {
+        let id = try store.upsert(content: .text(makeText("text-with-bad-sidecar")))
+        let sidecarURL = directory.appendingPathComponent(id.uuidString).appendingPathComponent("deferred-images.json")
+        try Data("{not valid json".utf8).write(to: sidecarURL)
+
+        var readErrors = 0
+        store.onReadError = { _ in readErrors += 1 }
+        let loaded = store.entry(id: id)
+        XCTAssertNotNil(loaded, "text remains readable when deferred-images.json is corrupt")
+        XCTAssertEqual(readErrors, 1, "corrupt deferred-images.json must report via onReadError")
+
+        // Externally removed tracked corrupt directory is purged from corruptRecords on clear().
+        let corruptID = try store.upsert(content: .text(makeText("to-corrupt")))
+        let corruptDir = directory.appendingPathComponent(corruptID.uuidString)
+        try Data("broken".utf8).write(to: corruptDir.appendingPathComponent("record.json"))
+        let reloaded = HistoryStore(directory: directory)
+        XCTAssertEqual(reloaded.corruptRecords.map(\.id), [corruptID])
+
+        try FileManager.default.removeItem(at: corruptDir)
+        try reloaded.clear()
+        XCTAssertTrue(reloaded.corruptRecords.isEmpty,
+                      "clear() must drop tracked corrupt entries whose directory was already removed externally")
+    }
 }
