@@ -1,0 +1,26 @@
+#!/bin/bash
+# Local pre-push CI hook. Enable once per clone with:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+has_non_delete=0
+
+if [ ! -t 0 ]; then
+    while read -r _local_ref local_sha _remote_ref _remote_sha; do
+        if [ -n "${local_sha:-}" ] && [ "$local_sha" != "$ZERO_SHA" ]; then
+            has_non_delete=1
+            break
+        fi
+    done
+else
+    has_non_delete=1
+fi
+
+if [ "$has_non_delete" -eq 0 ]; then
+    exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+echo "Running Pinboard local CI (pre-push)..."
+exec "$ROOT/scripts/local-ci.sh"

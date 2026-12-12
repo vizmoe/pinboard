@@ -14,6 +14,8 @@ surfaces, state authority map, and parallel-agent slicing rules, see
 ./scripts/build-app.sh            # release bundle at .build/Pinboard.app
 ./scripts/build-app.sh debug      # debug bundle
 open .build/Pinboard.app
+./scripts/local-ci.sh             # local CI gate: architecture guard + bash -n + swift test
+git config core.hooksPath .githooks  # enable local pre-push CI hook
 swift build                       # compile only (no bundle)
 swift test                        # headless unit tests (AppKit + architecture guards)
 python3 scripts/check-architecture.py  # verify domain DAG, boundaries, LOC & suppressions
@@ -21,7 +23,8 @@ python3 scripts/check-architecture.py  # verify domain DAG, boundaries, LOC & su
 
 `xcode-select` on this machine points at CommandLineTools, whose toolchain cannot
 link the SwiftPM manifest. Export `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
-before running `swift build` directly; `scripts/build-app.sh` does this automatically.
+before running `swift build` directly; `scripts/build-app.sh` and
+`scripts/local-ci.sh` do this automatically.
 
 ## URL scheme
 

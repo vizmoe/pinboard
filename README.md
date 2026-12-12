@@ -144,17 +144,25 @@ Requires Xcode (Swift toolchain) on macOS 13+.
 ```bash
 ./scripts/build-app.sh          # builds .build/Pinboard.app (release)
 open .build/Pinboard.app        # launch
-swift test                      # headless unit tests
+./scripts/local-ci.sh           # architecture guard, shell checks, and swift test
 ```
 
-If `xcode-select` points at CommandLineTools, prefix SwiftPM commands with
-`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+To run the local verification gate automatically before every `git push`:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+If `xcode-select` points at CommandLineTools, prefix standalone SwiftPM commands with
+`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (`scripts/build-app.sh` and
+`scripts/local-ci.sh` handle this automatically).
 
 ## Releasing
 
-The [release workflow](.github/workflows/release.yml) runs tests and verifies
-installable DMGs on both supported architectures for PRs and `main`.
-Only version tags publish a Release, after all checks pass.
+Routine verification runs locally via `./scripts/local-ci.sh` (and `.githooks/pre-push`).
+The [release workflow](.github/workflows/release.yml) runs on `v*` version tags, executing
+tests, building and verifying installable DMGs on both supported architectures, and
+publishing the GitHub Release after all checks pass.
 
 Update `CFBundleShortVersionString` and `CFBundleVersion` in
 [Info.plist](Resources/Info.plist) through a PR. Once merged, tag the verified

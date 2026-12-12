@@ -267,4 +267,113 @@ final class ArchitectureGuardTests: XCTestCase {
             }
         }
     }
+
+    func testNegativeControlCatchesHardenedParserBypasses() throws {
+        try withTempFixture([
+            "Core/CoreModel.swift": "struct CoreModel {}\n",
+            "App/AppDelegate.swift": "public final class AppDelegate {}\n",
+            "App/AppEntry.swift": "/* doc */ final class AppEntry { let c = CoreModel() }\n"
+        ]) { root in
+            XCTAssertEqual(try runChecker(root: root).exitCode, 0)
+
+            // 1. Inline block comment or #if-indented type in App/ must still be indexed for [DAG].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: "struct CoreModel { let leak: AppEntry? = nil }\n"
+            )
+            let commentLeadDag = try runChecker(root: root)
+            XCTAssertNotEqual(commentLeadDag.exitCode, 0, "Inline block comment before AppEntry must not hide [DAG] edge")
+            XCTAssertTrue(commentLeadDag.output.contains("[DAG]"), commentLeadDag.output)
+
+            try writeFixtureFile(
+                root: root,
+                relPath: "App/AppEntry.swift",
+                contents: """
+                #if os(macOS)
+                    final class AppEntry { let c = CoreModel() }
+                #endif
+                """
+            )
+            let ifdefDag = try runChecker(root: root)
+            XCTAssertNotEqual(ifdefDag.exitCode, 0, "#if-indented AppEntry must still be indexed for [DAG]")
+            XCTAssertTrue(ifdefDag.output.contains("[DAG]"), ifdefDag.output)
+
+            try writeFixtureFile(root: root, relPath: "Core/CoreModel.swift", contents: "struct CoreModel {}\n")
+            try writeFixtureFile(root: root, relPath: "App/AppEntry.swift", contents: "final class AppEntry {}\n")
+            XCTAssertEqual(try runChecker(root: root).exitCode, 0)
+
+            // 2. Unauthorized public/open surface variants: open class, leading whitespace/comment,
+            //    #if-indented, nested-paren attributes, and public/open members inside extensions.
+            let publicBypassSnippets = [
+                "open class CoreModel {}\n",
+                "/* doc */ public struct CoreModel {}\n",
+                "    public struct CoreModel {}\n",
+                "#if os(macOS)\n    public struct CoreModel {}\n#endif\n",
+                "@MyAttr(a(b)) public struct CoreModel {}\n",
+                "@available(*, deprecated, message: \"x \\(1)\") public struct CoreModel {}\n",
+                "extension String {\n    func ok() {}\n    public func leak() {}\n}\n",
+                "extension String {\n    open var leak: Int { 1 }\n}\n",
+                "extension String {\n    public init(leak: Int) { self = \"\" }\n}\n"
+            ]
+            for snippet in publicBypassSnippets {
+                try writeFixtureFile(root: root, relPath: "Core/CoreModel.swift", contents: snippet)
+                let pubFail = try runChecker(root: root)
+                XCTAssertNotEqual(pubFail.exitCode, 0, "Expected [PUBLIC_API] failure for:\n\(snippet)")
+                XCTAssertTrue(pubFail.output.contains("[PUBLIC_API]"), "Expected [PUBLIC_API] for:\n\(snippet)\nGot:\n\(pubFail.output)")
+            }
+
+            // 3. Clean controls: internal extension members, extension AppDelegate in App/, and division.
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: """
+                struct CoreModel {
+                    func ratio(_ a: Int, _ b: Int, _ c: Int) -> Int {
+                        let x = a / b / c
+                        return (x + a) / 2 / 3
+                    }
+                }
+                extension String {
+                    func internalHelper() {}
+                }
+                """
+            )
+            try writeFixtureFile(
+                root: root,
+                relPath: "App/AppDelegate.swift",
+                contents: """
+                public final class AppDelegate {}
+                extension AppDelegate {
+                    public func allowedDelegateHook() {}
+                }
+                """
+            )
+            let cleanPass = try runChecker(root: root)
+            XCTAssertEqual(cleanPass.exitCode, 0, "Clean controls must pass:\n\(cleanPass.output)")
+
+            // 4. Module-qualified @unchecked Swift.Sendable must fail [COMPLEXITY].
+            try writeFixtureFile(
+                root: root,
+                relPath: "Core/CoreModel.swift",
+                contents: "final class CoreModel: @unchecked Swift.Sendable {}\n"
+            )
+            let qualSendable = try runChecker(root: root)
+            XCTAssertNotEqual(qualSendable.exitCode, 0)
+            XCTAssertTrue(qualSendable.output.contains("[COMPLEXITY]"), qualSendable.output)
+
+            // 5. Swift regex literals containing quotes or `/*` must not desync stripping and hide violations.
+            let regexBypassSnippets: [(snippet: String, tag: String)] = [
+                ("struct CoreModel { let r = /\"foo/; let leak: AppEntry? = nil }\n", "[DAG]"),
+                ("struct CoreModel { let r = /a[/*]b/; func f() { _ = try! JSONEncoder().encode([1]) } }\n", "[COMPLEXITY]"),
+                ("struct CoreModel { let r = #/a/*\"b/#; func f() { _ = try! JSONEncoder().encode([1]) } }\n", "[COMPLEXITY]")
+            ]
+            for (snippet, tag) in regexBypassSnippets {
+                try writeFixtureFile(root: root, relPath: "Core/CoreModel.swift", contents: snippet)
+                let regexFail = try runChecker(root: root)
+                XCTAssertNotEqual(regexFail.exitCode, 0, "Expected \(tag) failure for:\n\(snippet)")
+                XCTAssertTrue(regexFail.output.contains(tag), "Expected \(tag) for:\n\(snippet)\nGot:\n\(regexFail.output)")
+            }
+        }
+    }
 }
