@@ -51,40 +51,125 @@ HISTORY_FORBIDDEN_SYMBOLS = frozenset({
 MAX_FILE_LOC = 500
 ALLOWED_PUBLIC_TYPES = frozenset({"AppDelegate"})
 
-ATTR_PREFIX = r"(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^()\n]*\))?\s+)*"
-
-TOP_LEVEL_DECL_RE = re.compile(
-    rf"^{ATTR_PREFIX}"
-    r"(?:(?:public|internal|final|indirect|open|nonisolated)\s+)*"
-    r"(?:class|struct|enum|protocol|actor|typealias)\s+"
-    r"([A-Z][A-Za-z0-9_]*)",
-    re.MULTILINE,
-)
-
-PUBLIC_TOP_LEVEL_RE = re.compile(
-    rf"^{ATTR_PREFIX}"
-    r"(?:(?:final|indirect|open|nonisolated)\s+)*public\s+"
-    r"(?:(?:final|indirect|open|nonisolated)\s+)*"
-    r"(?:class|struct|enum|protocol|actor|typealias|extension|func|var|let)\s+"
-    r"([A-Za-z_][A-Za-z0-9_]*)",
-    re.MULTILINE,
-)
-
 SUPPRESSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("try!", re.compile(r"\btry!")),
     ("as!", re.compile(r"\bas!")),
-    ("@unchecked Sendable", re.compile(r"@unchecked\s+Sendable\b")),
+    ("@unchecked Sendable", re.compile(r"@unchecked\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)*Sendable\b")),
 ]
 
 TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 
+REGEX_LEADING_KEYWORDS = frozenset({
+    "return", "case", "in", "where", "if", "while", "guard", "switch",
+    "throw", "yield", "await", "try", "is", "as",
+})
+REGEX_LEADING_CHARS = frozenset("=([{,:;&|~^+-*%<>")
+
+SWIFT_SCAN_TOKEN_RE = re.compile(
+    r"@[A-Za-z_][A-Za-z0-9_.]*"
+    r"|#[A-Za-z_][A-Za-z0-9_]*"
+    r"|`[A-Za-z_][A-Za-z0-9_]*`"
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r"|\n"
+    r"|[^\s]"
+)
+
+ACCESS_PUBLIC_MODIFIERS = frozenset({"public", "open"})
+ACCESS_NONPUBLIC_MODIFIERS = frozenset({"internal", "fileprivate", "private", "package"})
+OTHER_DECL_MODIFIERS = frozenset({
+    "final", "indirect", "nonisolated", "static", "override", "convenience",
+    "required", "dynamic", "optional", "mutating", "nonmutating", "lazy",
+    "weak", "unowned", "consuming", "borrowing", "distributed", "async",
+    "prefix", "infix", "postfix",
+})
+CLASS_MODIFIER_FOLLOWERS = frozenset({
+    "func", "var", "let", "subscript", "override", "final", "dynamic",
+    "public", "open", "internal", "fileprivate", "private", "package", "nonisolated",
+})
+TYPE_DECL_KEYWORDS = frozenset({"class", "struct", "enum", "protocol", "actor", "typealias"})
+MEMBER_DECL_KEYWORDS = frozenset({"func", "var", "let", "init", "subscript"})
+
 
 def strip_comments_and_strings(source: str) -> str:
-    """Removes Swift comments (including nested block comments) and plain string
-    literal text while preserving executable code inside Swift string
-    interpolations (`\\(...)` and raw `\\#(...)`) and exact newline counts."""
+    """Removes Swift comments (including nested block comments), string literal
+    text, and Swift regex literals (`/.../` and `#/.../#`) while preserving
+    executable code inside string interpolations (`\\(...)` / `\\#(...)`) and
+    exact newline counts."""
     out: list[str] = []
     n = len(source)
+
+    def can_start_bare_regex() -> bool:
+        # Walk backwards over emitted tokens/chars skipping whitespace to check
+        # whether `/` is in expression-start position rather than division.
+        idx = len(out) - 1
+        while idx >= 0:
+            chunk = out[idx]
+            k = len(chunk) - 1
+            while k >= 0 and chunk[k] in (" ", "\t", "\n", "\r"):
+                k -= 1
+            if k >= 0:
+                last_ch = chunk[k]
+                if last_ch in REGEX_LEADING_CHARS:
+                    return True
+                if last_ch.isalnum() or last_ch == "_":
+                    chars: list[str] = []
+                    ci, ck = idx, k
+                    while ci >= 0:
+                        cchunk = out[ci]
+                        while ck >= 0 and (cchunk[ck].isalnum() or cchunk[ck] == "_"):
+                            chars.append(cchunk[ck])
+                            ck -= 1
+                        if ck >= 0:
+                            break
+                        ci -= 1
+                        if ci >= 0:
+                            ck = len(out[ci]) - 1
+                    word = "".join(reversed(chars))
+                    return word in REGEX_LEADING_KEYWORDS
+                return False
+            idx -= 1
+        return True
+
+    def find_bare_regex_end(start: int) -> int | None:
+        # Swift bare regex literals forbid leading horizontal space and newlines.
+        if start + 1 >= n or source[start + 1] in (" ", "\t", "\n", "\r", "/", "*"):
+            return None
+        k = start + 1
+        in_char_class = False
+        while k < n:
+            c = source[k]
+            if c in ("\n", "\r"):
+                return None
+            if c == "\\":
+                if k + 1 >= n or source[k + 1] in ("\n", "\r"):
+                    return None
+                k += 2
+                continue
+            if c == "[" and not in_char_class:
+                in_char_class = True
+                k += 1
+                continue
+            if c == "]" and in_char_class:
+                in_char_class = False
+                k += 1
+                continue
+            if c == "/" and not in_char_class:
+                return k + 1
+            k += 1
+        return None
+
+    def consume_extended_regex(start: int, hash_count: int) -> int:
+        out.append(" ")
+        close_delim = "/" + ("#" * hash_count)
+        i = start
+        while i < n:
+            if source.startswith(close_delim, i):
+                out.append(" ")
+                return i + len(close_delim)
+            if source[i] == "\n":
+                out.append("\n")
+            i += 1
+        return i
 
     def consume_string(start: int, hash_count: int, multiline: bool) -> int:
         out.append(" ")
@@ -144,7 +229,14 @@ def strip_comments_and_strings(source: str) -> str:
                         i += 1
                 out.append(" ")
                 continue
-            # Extended-delimiter raw string (#"..."# or #"""..."""#)
+            # Bare Swift regex literal (/pattern/)
+            if ch == "/" and can_start_bare_regex():
+                end = find_bare_regex_end(i)
+                if end is not None:
+                    out.append(" ")
+                    i = end
+                    continue
+            # Extended-delimiter raw string (#"..."# / #"""..."""#) or regex (#/.../#)
             if ch == "#":
                 j = i
                 while j < n and source[j] == "#":
@@ -155,6 +247,9 @@ def strip_comments_and_strings(source: str) -> str:
                     continue
                 if j < n and source[j] == '"':
                     i = consume_string(j + 1, hash_count=hash_count, multiline=False)
+                    continue
+                if j < n and source[j] == "/":
+                    i = consume_extended_regex(j + 1, hash_count=hash_count)
                     continue
             # Standard multiline or single-line string literal
             if source.startswith('"""', i):
@@ -176,6 +271,205 @@ def strip_comments_and_strings(source: str) -> str:
 
     scan_code(0, stop_on_closing_paren=False)
     return "".join(out)
+
+
+def scan_declarations(scrubbed: str) -> tuple[list[str], list[tuple[str, str | None, int]]]:
+    """Brace-depth-aware Swift declaration scanner over comment/string-scrubbed code.
+
+    Returns:
+      - top_level_types: capitalized type/typealias names declared at brace depth 0
+      - public_decls: (symbol, extension_owner_or_None, offset) for every `public`
+        or `open` declaration at top level or directly inside an `extension` body
+    """
+    tokens: list[tuple[str, str, int]] = []
+    for match in SWIFT_SCAN_TOKEN_RE.finditer(scrubbed):
+        raw_tok = match.group(0)
+        offset = match.start()
+        if raw_tok == "\n":
+            tokens.append(("NEWLINE", "\n", offset))
+        elif raw_tok.startswith("@") and len(raw_tok) > 1:
+            tokens.append(("AT", raw_tok, offset))
+        elif raw_tok.startswith("#") and len(raw_tok) > 1:
+            tokens.append(("DIRECTIVE", raw_tok, offset))
+        elif raw_tok.startswith("`") and raw_tok.endswith("`"):
+            tokens.append(("IDENT", raw_tok[1:-1], offset))
+        elif raw_tok[0].isalpha() or raw_tok[0] == "_":
+            tokens.append(("IDENT", raw_tok, offset))
+        else:
+            tokens.append(("PUNCT", raw_tok, offset))
+
+    top_level_types: list[str] = []
+    public_decls: list[tuple[str, str | None, int]] = []
+    scope_stack: list[tuple[str, str | None]] = []
+    at_stmt_start = True
+    i = 0
+    count = len(tokens)
+
+    def skip_balanced_parens(idx: int) -> int:
+        if idx >= count or tokens[idx][1] != "(":
+            return idx
+        depth = 0
+        while idx < count:
+            tok_text = tokens[idx][1]
+            if tok_text == "(":
+                depth += 1
+            elif tok_text == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+            idx += 1
+        return idx
+
+    def skip_to_body_lbrace(idx: int) -> int | None:
+        paren_depth = 0
+        bracket_depth = 0
+        while idx < count:
+            tok_text = tokens[idx][1]
+            if tok_text == "(":
+                paren_depth += 1
+            elif tok_text == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif tok_text == "[":
+                bracket_depth += 1
+            elif tok_text == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif tok_text == "{" and paren_depth == 0 and bracket_depth == 0:
+                return idx
+            elif tok_text in (";", "}") and paren_depth == 0 and bracket_depth == 0:
+                return None
+            idx += 1
+        return None
+
+    while i < count:
+        kind, text, _ = tokens[i]
+        if kind == "NEWLINE" or text == ";":
+            at_stmt_start = True
+            i += 1
+            continue
+        if text == "{":
+            scope_stack.append(("other", None))
+            at_stmt_start = True
+            i += 1
+            continue
+        if text == "}":
+            if scope_stack:
+                scope_stack.pop()
+            at_stmt_start = True
+            i += 1
+            continue
+        if kind == "DIRECTIVE" and text in ("#if", "#elseif", "#else", "#endif", "#warning", "#error"):
+            i += 1
+            while i < count and tokens[i][0] != "NEWLINE":
+                i += 1
+            at_stmt_start = True
+            continue
+
+        in_top_level = len(scope_stack) == 0
+        in_extension = len(scope_stack) > 0 and scope_stack[-1][0] == "extension"
+
+        if at_stmt_start and (in_top_level or in_extension):
+            j = i
+            public_offset: int | None = None
+            while j < count:
+                tk, tv, toff = tokens[j]
+                if tk == "AT":
+                    j += 1
+                    if j < count and tokens[j][1] == "(":
+                        j = skip_balanced_parens(j)
+                    while j < count and tokens[j][0] == "NEWLINE":
+                        j += 1
+                    continue
+                if tk == "IDENT" and tv in ACCESS_PUBLIC_MODIFIERS:
+                    if public_offset is None:
+                        public_offset = toff
+                    j += 1
+                    if j < count and tokens[j][1] == "(":
+                        j = skip_balanced_parens(j)
+                    continue
+                if tk == "IDENT" and tv in ACCESS_NONPUBLIC_MODIFIERS:
+                    j += 1
+                    if j < count and tokens[j][1] == "(":
+                        j = skip_balanced_parens(j)
+                    continue
+                if tk == "IDENT" and tv in OTHER_DECL_MODIFIERS:
+                    j += 1
+                    if tv == "unowned" and j < count and tokens[j][1] == "(":
+                        j = skip_balanced_parens(j)
+                    continue
+                if tk == "IDENT" and tv == "class":
+                    if j + 1 < count and tokens[j + 1][0] == "IDENT" and tokens[j + 1][1] in CLASS_MODIFIER_FOLLOWERS:
+                        j += 1
+                        continue
+                break
+
+            if j < count and tokens[j][0] == "IDENT":
+                kw = tokens[j][1]
+                ext_owner = scope_stack[-1][1] if in_extension else None
+
+                if kw == "extension":
+                    k = j + 1
+                    parts: list[str] = []
+                    if k < count and tokens[k][0] == "IDENT":
+                        parts.append(tokens[k][1])
+                        k += 1
+                        while k + 1 < count and tokens[k][1] == "." and tokens[k + 1][0] == "IDENT":
+                            parts.append(tokens[k + 1][1])
+                            k += 2
+                    extended_name = ".".join(parts) if parts else "extension"
+                    if public_offset is not None:
+                        public_decls.append((extended_name, ext_owner, public_offset))
+                    lbrace = skip_to_body_lbrace(k)
+                    if lbrace is not None:
+                        scope_stack.append(("extension", extended_name))
+                        at_stmt_start = True
+                        i = lbrace + 1
+                        continue
+                    at_stmt_start = False
+                    i = k
+                    continue
+
+                if kw in TYPE_DECL_KEYWORDS:
+                    k = j + 1
+                    type_name = tokens[k][1] if (k < count and tokens[k][0] == "IDENT") else ""
+                    if type_name:
+                        k += 1
+                        if in_top_level and type_name[0].isupper():
+                            top_level_types.append(type_name)
+                        if public_offset is not None:
+                            public_decls.append((type_name, ext_owner, public_offset))
+                    if kw == "typealias":
+                        at_stmt_start = False
+                        i = k
+                        continue
+                    lbrace = skip_to_body_lbrace(k)
+                    if lbrace is not None:
+                        scope_stack.append(("type", type_name or None))
+                        at_stmt_start = True
+                        i = lbrace + 1
+                        continue
+                    at_stmt_start = False
+                    i = k
+                    continue
+
+                if kw in MEMBER_DECL_KEYWORDS:
+                    k = j + 1
+                    if kw in ("init", "subscript"):
+                        symbol = kw
+                    elif k < count and tokens[k][0] == "IDENT":
+                        symbol = tokens[k][1]
+                        k += 1
+                    else:
+                        symbol = kw
+                    if public_offset is not None:
+                        public_decls.append((symbol, ext_owner, public_offset))
+                    at_stmt_start = False
+                    i = k
+                    continue
+
+        at_stmt_start = False
+        i += 1
+
+    return top_level_types, public_decls
 
 
 def find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
@@ -245,8 +539,8 @@ def check_repository(repo_root: pathlib.Path) -> tuple[list[str], dict[str, set[
         scrubbed = strip_comments_and_strings(raw)
         files_by_domain[domain].append((path, scrubbed, loc))
 
-        for match in TOP_LEVEL_DECL_RE.finditer(scrubbed):
-            type_name = match.group(1)
+        top_level_types, public_decls = scan_declarations(scrubbed)
+        for type_name in top_level_types:
             type_owner[type_name] = domain
 
         for label, pattern in SUPPRESSION_PATTERNS:
@@ -256,12 +550,13 @@ def check_repository(repo_root: pathlib.Path) -> tuple[list[str], dict[str, set[
                     f"[COMPLEXITY] Forbidden `{label}` in {path.relative_to(repo_root)}:{ln}"
                 )
 
-        for match in PUBLIC_TOP_LEVEL_RE.finditer(scrubbed):
-            symbol = match.group(1)
-            if not (domain == "App" and symbol in ALLOWED_PUBLIC_TYPES):
-                ln = line_number(scrubbed, match.start())
+        for symbol, ext_owner, offset in public_decls:
+            target = ext_owner if ext_owner is not None else symbol
+            if not (domain == "App" and target in ALLOWED_PUBLIC_TYPES):
+                ln = line_number(scrubbed, offset)
+                qual = f"extension {ext_owner}.{symbol}" if ext_owner is not None else symbol
                 violations.append(
-                    f"[PUBLIC_API] Unauthorized public top-level declaration `{symbol}` "
+                    f"[PUBLIC_API] Unauthorized public/open declaration `{qual}` "
                     f"in {path.relative_to(repo_root)}:{ln} (only AppDelegate may be public)"
                 )
 

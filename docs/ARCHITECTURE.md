@@ -75,7 +75,7 @@ Every arrow points strictly downward. Cycles, reverse edges, and incoming edges 
 3. **`[COMPLEXITY]`**: Max 500 LOC per Swift file; zero `try!`, `as!`, or `@unchecked Sendable`.
 4. **`[PUBLIC_API]`**: Only `AppDelegate` may be declared `public`.
 
-`Tests/PinboardKitTests/ArchitectureGuardTests.swift` runs automatically in `swift test` and GitHub Actions CI (`arm64` + `x86_64`), validating the live repository **and** executing negative-control tests against synthetic fixture trees that plant violations for every rule class to guarantee the guard remains falsifiable.
+`Tests/PinboardKitTests/ArchitectureGuardTests.swift` runs automatically in `./scripts/local-ci.sh` (`.githooks/pre-push`), `swift test`, and GitHub Actions release builds (`v*` tags on `arm64` + `x86_64`), validating the live repository **and** executing negative-control tests against synthetic fixture trees that plant violations for every rule class to guarantee the guard remains falsifiable.
 
 ## 6. Parallel Multi-Agent Slicing Guide
 
@@ -83,4 +83,4 @@ Because domains form a strict DAG with narrow injection seams, multiple agents c
 
 - **Independent vertical leaves:** `Markdown/`, `Clipboard/`, `Settings/`, `Text/`, and `Image/` have zero mutual dependencies — changes in `Text/` and `Image/` (or `Clipboard/` and `Markdown/`) never conflict.
 - **Contract-first cross-layer work:** If a task needs a new capability across a boundary (e.g., a new `PinContentDisplaying` hook, `SettingsActions` callback, or headless `ImageCompositor` entry point), land the seam in the lower layer first, then fan out implementations concurrently.
-- **Pre-PR gate:** Run `python3 scripts/check-architecture.py` and `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test` before opening a PR.
+- **Pre-PR gate:** Run `./scripts/local-ci.sh` (or enable `.githooks/pre-push` via `git config core.hooksPath .githooks`) before pushing or opening a PR.
