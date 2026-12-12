@@ -553,5 +553,38 @@ final class HistorySyncTests: XCTestCase {
         currentTime = currentTime.addingTimeInterval(10 * 86_400)
         manager.handleSystemWake()
         XCTAssertNil(store.record(id: wakeID), "system wake must prune expired records")
+
+        // 4. Wake and History panel open prune newly expired records even within pruneInterval of lastPrune.
+        manager.historyPruneInterval = 3600
+        let soonExpiring = try makePin()
+        let soonID = try XCTUnwrap(soonExpiring.historyRecordID)
+        XCTAssertTrue(soonExpiring.closePin())
+        // Advance to 6 days 23h50m -> not yet expired; force prune sets lastPrune.
+        currentTime = currentTime.addingTimeInterval(7 * 86_400 - 600)
+        manager.pruneHistoryIfDue(force: true)
+        XCTAssertNotNil(store.record(id: soonID))
+
+        // Advance only 15 minutes (< 1h pruneInterval) -> now past 7-day retention!
+        currentTime = currentTime.addingTimeInterval(900)
+        manager.handleSystemWake()
+        XCTAssertNil(store.record(id: soonID), "wake must prune expired record even when <1h since last prune")
+
+        // 5. Periodic timer forces prune so slight wall-clock jitter never skips alternating ticks.
+        let jitterPin = try makePin()
+        let jitterID = try XCTUnwrap(jitterPin.historyRecordID)
+        XCTAssertTrue(jitterPin.closePin())
+        currentTime = currentTime.addingTimeInterval(7 * 86_400 - 10)
+        manager.pruneHistoryIfDue(force: true)
+        XCTAssertNotNil(store.record(id: jitterID))
+        currentTime = currentTime.addingTimeInterval(20) // only 20s (< 3600s pruneInterval), but record expired!
+        let jitterPruned = expectation(description: "timer tick forces prune despite <pruneInterval delta")
+        store.onChange = { [weak store] in
+            if store?.record(id: jitterID) == nil { jitterPruned.fulfill() }
+        }
+        manager.startHistoryRetentionTimer(interval: 0.02)
+        wait(for: [jitterPruned], timeout: 2)
+        manager.stopHistoryRetentionTimer()
+        store.onChange = nil
+        XCTAssertNil(store.record(id: jitterID))
     }
 }

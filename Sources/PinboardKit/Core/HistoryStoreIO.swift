@@ -90,32 +90,46 @@ enum HistoryStoreIO {
         return true
     }
 
-    static func orphanRecordDirectoryIDs(
+    struct OrphanDirectory {
+        let id: UUID
+        let url: URL
+    }
+
+    static func orphanRecordDirectories(
         in directory: URL,
         knownValidIDs: Set<UUID>,
         trackedCorruptIDs: [UUID],
         excluding liveIDs: Set<UUID>,
         olderThan cutoff: Date?
-    ) -> [UUID] {
-        var candidates = Set(trackedCorruptIDs)
+    ) -> [OrphanDirectory] {
+        var onDiskByID: [UUID: URL] = [:]
         if let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
             for name in entries {
                 guard let id = UUID(uuidString: name) else { continue }
-                let itemURL = directory.appendingPathComponent(name)
+                let itemURL = directory.appendingPathComponent(name, isDirectory: true)
                 if isOwnedRecordDirectory(itemURL) {
-                    candidates.insert(id)
+                    onDiskByID[id] = itemURL
                 }
             }
         }
-        var results: [UUID] = []
-        for id in candidates where !knownValidIDs.contains(id) && !liveIDs.contains(id) {
-            let itemURL = directory.appendingPathComponent(id.uuidString, isDirectory: true)
-            guard isOwnedRecordDirectory(itemURL) else { continue }
-            if let cutoff {
-                let mtime = (try? itemURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                guard let mtime, mtime < cutoff else { continue }
+        let trackedSet = Set(trackedCorruptIDs)
+        let candidateIDs = trackedSet.union(onDiskByID.keys)
+        var results: [OrphanDirectory] = []
+        for id in candidateIDs where !knownValidIDs.contains(id) && !liveIDs.contains(id) {
+            if let itemURL = onDiskByID[id] {
+                if let cutoff {
+                    let mtime = (try? itemURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    guard let mtime, mtime < cutoff else { continue }
+                }
+                results.append(OrphanDirectory(id: id, url: itemURL))
+            } else if trackedSet.contains(id) {
+                // Tracked corrupt directory was already removed externally; include so
+                // removeRecords purges the stale corruptRecords entry on `.fileNoSuchFile`.
+                results.append(OrphanDirectory(
+                    id: id,
+                    url: directory.appendingPathComponent(id.uuidString, isDirectory: true)
+                ))
             }
-            results.append(id)
         }
         return results
     }

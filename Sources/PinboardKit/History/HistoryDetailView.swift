@@ -141,6 +141,7 @@ final class HistoryDetailView: NSView {
 
     func showUnreadable() {
         ambientWell.isHidden = true
+        imageView.image = nil
         scrollView.isHidden = true
         errorIcon.isHidden = false
     }

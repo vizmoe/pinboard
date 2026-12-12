@@ -25,8 +25,11 @@ final class DeferredImageResolver {
     private struct PendingResult {
         let generation: UInt64
         let image: DeferredImage
-        let data: Data?
+        let decodedImage: NSImage?
     }
+
+    /// Inline `data:` URIs larger than 64 KiB decode asynchronously off the main thread.
+    static let asyncDataURIThresholdBytes = 64 * 1024
 
     var imageLoader: RemoteImageFetching = RemoteImageLoader.shared
     var localFileLoader: LocalImageFetching = LocalImageFileLoader.shared
@@ -37,56 +40,97 @@ final class DeferredImageResolver {
 
     private(set) var generation: UInt64 = 0
     private var inFlightAttachments: Set<ObjectIdentifier> = []
-    private var activeLocalLoads: [ObjectIdentifier: DeferredImageLoadCancellable] = [:]
+    private var activeLoads: [ObjectIdentifier: DeferredImageLoadCancellable] = [:]
     private var failedAttachments: Set<ObjectIdentifier> = []
+    private var queuedPendingAttachments: Set<ObjectIdentifier> = []
     private var pendingResults: [PendingResult] = []
 
     deinit {
-        cancelActiveLocalLoads()
+        cancelActiveLoads()
     }
 
     /// Invalidates all in-flight and queued callbacks for prior content and
-    /// cancels active local file reads.
+    /// cancels active decode/file operations.
     func reset() {
         generation &+= 1
-        cancelActiveLocalLoads()
+        cancelActiveLoads()
         inFlightAttachments.removeAll()
         failedAttachments.removeAll()
+        queuedPendingAttachments.removeAll()
         pendingResults.removeAll()
     }
 
     func resolve(host: DeferredImageHost) {
         let expectedGeneration = generation
+        let maxDisplayPixels = maxDisplayPixelDimensionOverride
+            ?? max(1600, ceil(host.wrapWidthForDeferredImages * 2))
+        let decoder = imageDecoder
+        let limits = decodeLimits
         for image in deferredImages(in: host.textStorageForDeferredImages) {
             let attachmentID = ObjectIdentifier(image.attachment)
-            guard !failedAttachments.contains(attachmentID) else { continue }
+            guard !failedAttachments.contains(attachmentID),
+                  !queuedPendingAttachments.contains(attachmentID) else { continue }
 
             switch DeferredImages.classify(image.source) {
             case .dataURI(let raw):
-                let data = DeferredImages.dataURI(raw, maxBytes: decodeLimits.maxBytes)
-                applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
+                if raw.utf8.count > Self.asyncDataURIThresholdBytes {
+                    guard inFlightAttachments.insert(attachmentID).inserted else { continue }
+                    let handle = localFileLoader.decodeDataURIAsync(
+                        raw,
+                        maxDisplayPixelDimension: maxDisplayPixels,
+                        limits: limits,
+                        decoder: decoder
+                    ) { [weak self, weak host] decoded in
+                        guard let self else { return }
+                        self.inFlightAttachments.remove(attachmentID)
+                        self.activeLoads.removeValue(forKey: attachmentID)
+                        guard self.generation == expectedGeneration, let host else { return }
+                        self.applyDecoded(decoded, for: image, expectedGeneration: expectedGeneration, host: host)
+                    }
+                    if inFlightAttachments.contains(attachmentID) {
+                        activeLoads[attachmentID] = handle
+                    }
+                } else {
+                    let data = DeferredImages.dataURI(raw, maxBytes: limits.maxBytes)
+                    let decoded = data.flatMap { decoder($0, maxDisplayPixels, limits) }
+                    applyDecoded(decoded, for: image, expectedGeneration: expectedGeneration, host: host)
+                }
             case .fileURL(let url):
                 guard inFlightAttachments.insert(attachmentID).inserted else { continue }
-                let handle = localFileLoader.loadFile(at: url, maxBytes: decodeLimits.maxBytes) { [weak self, weak host] data in
+                let handle = localFileLoader.loadDecodedFile(
+                    at: url,
+                    maxDisplayPixelDimension: maxDisplayPixels,
+                    limits: limits,
+                    decoder: decoder
+                ) { [weak self, weak host] decoded in
                     guard let self else { return }
                     self.inFlightAttachments.remove(attachmentID)
-                    self.activeLocalLoads.removeValue(forKey: attachmentID)
+                    self.activeLoads.removeValue(forKey: attachmentID)
                     guard self.generation == expectedGeneration, let host else { return }
-                    self.applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
+                    self.applyDecoded(decoded, for: image, expectedGeneration: expectedGeneration, host: host)
                 }
                 if inFlightAttachments.contains(attachmentID) {
-                    activeLocalLoads[attachmentID] = handle
+                    activeLoads[attachmentID] = handle
                 }
             case .remoteURL(let url):
                 guard inFlightAttachments.insert(attachmentID).inserted else { continue }
-                imageLoader.fetch(url) { [weak self, weak host] data in
+                let handle = imageLoader.fetchDecoded(
+                    url,
+                    maxDisplayPixelDimension: maxDisplayPixels,
+                    limits: limits,
+                    decoder: decoder
+                ) { [weak self, weak host] decoded in
                     guard let self else { return }
                     self.inFlightAttachments.remove(attachmentID)
+                    self.activeLoads.removeValue(forKey: attachmentID)
                     guard self.generation == expectedGeneration, let host else { return }
-                    self.applyResult(data, for: image, expectedGeneration: expectedGeneration, host: host)
+                    self.applyDecoded(decoded, for: image, expectedGeneration: expectedGeneration, host: host)
+                }
+                if inFlightAttachments.contains(attachmentID) {
+                    activeLoads[attachmentID] = handle
                 }
             case .unsupported:
-                applyResult(nil, for: image, expectedGeneration: expectedGeneration, host: host)
+                applyDecoded(nil, for: image, expectedGeneration: expectedGeneration, host: host)
             }
         }
     }
@@ -96,36 +140,38 @@ final class DeferredImageResolver {
         guard !host.shouldDeferImageMutation, !pendingResults.isEmpty else { return }
         let queued = pendingResults
         pendingResults.removeAll()
+        queuedPendingAttachments.removeAll()
         for entry in queued where entry.generation == generation {
-            applyResult(entry.data, for: entry.image, expectedGeneration: entry.generation, host: host)
+            applyDecoded(entry.decodedImage, for: entry.image, expectedGeneration: entry.generation, host: host)
         }
     }
 
-    private func cancelActiveLocalLoads() {
-        let handles = activeLocalLoads.values
-        activeLocalLoads.removeAll()
+    private func cancelActiveLoads() {
+        let handles = activeLoads.values
+        activeLoads.removeAll()
         for handle in handles {
             handle.cancel()
         }
     }
 
-    private func applyResult(
-        _ data: Data?,
+    private func applyDecoded(
+        _ nsImage: NSImage?,
         for image: DeferredImage,
         expectedGeneration: UInt64,
         host: DeferredImageHost
     ) {
         guard generation == expectedGeneration else { return }
+        let attachmentID = ObjectIdentifier(image.attachment)
         if host.shouldDeferImageMutation {
-            pendingResults.append(PendingResult(generation: expectedGeneration, image: image, data: data))
+            if queuedPendingAttachments.insert(attachmentID).inserted {
+                pendingResults.append(PendingResult(generation: expectedGeneration, image: image, decodedImage: nsImage))
+            }
             return
         }
-        let maxDisplayPixels = maxDisplayPixelDimensionOverride
-            ?? max(1600, ceil(host.wrapWidthForDeferredImages * 2))
-        if let data, let nsImage = imageDecoder(data, maxDisplayPixels, decodeLimits), nsImage.isValid {
+        if let nsImage, nsImage.isValid {
             install(nsImage, for: image, host: host)
         } else {
-            failedAttachments.insert(ObjectIdentifier(image.attachment))
+            failedAttachments.insert(attachmentID)
             showAltText(for: image, host: host)
         }
     }

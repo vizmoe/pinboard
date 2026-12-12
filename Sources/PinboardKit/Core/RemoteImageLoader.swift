@@ -1,10 +1,39 @@
-import Foundation
+import AppKit
 import SafeImageDownload
 
 protocol RemoteImageFetching {
     /// Main-thread completion. nil means the image is unavailable; the display
     /// boundary deliberately keeps alt text while canonical source stays intact.
     func fetch(_ url: URL, completion: @escaping (Data?) -> Void)
+
+    /// Fetches and decodes an image payload with bounded display sizing.
+    /// Production loaders decode off the main thread; test stubs inherit a
+    /// synchronous decode fallback via the default extension.
+    @discardableResult
+    func fetchDecoded(
+        _ url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable
+}
+
+extension RemoteImageFetching {
+    @discardableResult
+    func fetchDecoded(
+        _ url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        fetch(url) { data in
+            let decoded = data.flatMap { decoder($0, maxDisplayPixelDimension, limits) }
+            completion(decoded)
+        }
+        return NoOpDeferredImageLoadHandle()
+    }
 }
 
 /// Bounded image downloads. DNS answers are validated at socket creation (also
@@ -23,6 +52,13 @@ final class RemoteImageLoader: RemoteImageFetching {
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "Pinboard image downloads"
+        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    private let decodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "Pinboard remote image decode"
         queue.maxConcurrentOperationCount = 4
         queue.qualityOfService = .userInitiated
         return queue
@@ -105,5 +141,35 @@ final class RemoteImageLoader: RemoteImageFetching {
                 callbacks.forEach { $0(data) }
             }
         }
+    }
+
+    @discardableResult
+    func fetchDecoded(
+        _ url: URL,
+        maxDisplayPixelDimension: CGFloat,
+        limits: DeferredImages.DecodeLimits,
+        decoder: @escaping (Data, CGFloat, DeferredImages.DecodeLimits) -> NSImage?,
+        completion: @escaping (NSImage?) -> Void
+    ) -> DeferredImageLoadCancellable {
+        let handle = DeferredOperationHandle()
+        fetch(url) { [weak self] data in
+            guard !handle.isCancelled else { return }
+            guard let self, let data else {
+                completion(nil)
+                return
+            }
+            let operation = BlockOperation {
+                guard !handle.isCancelled else { return }
+                let decoded = decoder(data, maxDisplayPixelDimension, limits)
+                guard !handle.isCancelled else { return }
+                DispatchQueue.main.async {
+                    guard !handle.isCancelled else { return }
+                    completion(decoded)
+                }
+            }
+            handle.attach(operation)
+            self.decodeQueue.addOperation(operation)
+        }
+        return handle
     }
 }

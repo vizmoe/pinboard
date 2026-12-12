@@ -14,6 +14,8 @@ final class HistoryViewModel {
     private var cachedThumbnailKeys: [UUID: (revision: UInt64, keys: Set<NSString>)] = [:]
     var onChange: (() -> Void)?
     var records: [HistoryRecord] { store.records }
+    var corruptRecordCount: Int { store.corruptRecords.count }
+    var hasClearableHistory: Bool { !records.isEmpty || !store.corruptRecords.isEmpty }
     var searchText = ""
     var selection: HistoryRecord.ID?
 
